@@ -27,6 +27,11 @@ class SettingsService {
     return key;
   }
 
+  Future<void> setApiKeyValue(String key) async {
+    final p = await _prefs;
+    await p.setString(_keyApiKey, key);
+  }
+
   Future<int> getPort() async {
     final p = await _prefs;
     return p.getInt(_keyPort) ?? defaultPort;

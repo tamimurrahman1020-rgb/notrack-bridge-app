@@ -12,6 +12,7 @@ dependencies:
   webview_flutter: ^4.10.0
   cupertino_icons: ^1.0.8
   shared_preferences: ^2.3.3
+  wakelock_plus: ^1.2.10
 
 dev_dependencies:
   flutter_test:

@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../services/bridge_service.dart';
@@ -174,6 +175,7 @@ class _LoginScreenState extends State<LoginScreen> {
         chatHandler: sendPromptAndWaitReply,
       );
       await _settings.setEnabled(true);
+      await WakelockPlus.enable();
       if (!mounted) return;
       setState(() {
         _serverRunning = true;
@@ -191,6 +193,7 @@ class _LoginScreenState extends State<LoginScreen> {
   Future<void> _stopServer() async {
     await _apiServer.stop();
     await _settings.setEnabled(false);
+    await WakelockPlus.disable();
     if (!mounted) return;
     setState(() {
       _serverRunning = false;
@@ -211,6 +214,13 @@ class _LoginScreenState extends State<LoginScreen> {
     _apiServer.updateApiKey(_apiKey);
     if (mounted) setState(() {});
     return _apiKey;
+  }
+
+  Future<void> _setApiKey(String key) async {
+    _apiKey = key;
+    await _settings.setApiKeyValue(key);
+    _apiServer.updateApiKey(_apiKey);
+    if (mounted) setState(() {});
   }
 
   Future<void> _updatePort(int port) async {
@@ -263,6 +273,7 @@ class _LoginScreenState extends State<LoginScreen> {
             await _refreshBridge();
             if (mounted) setState(() {});
           },
+          onSetApiKey: _setApiKey,
         ),
       ),
     );

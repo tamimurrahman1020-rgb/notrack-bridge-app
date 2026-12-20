@@ -12,6 +12,7 @@ class ServerScreen extends StatefulWidget {
   final Future<String> Function() onRegenerateKey;
   final Future<void> Function(int port) onPortChanged;
   final Future<void> Function() onRefresh;
+  final Future<void> Function(String key) onSetApiKey;
 
   const ServerScreen({
     super.key,
@@ -25,6 +26,7 @@ class ServerScreen extends StatefulWidget {
     required this.onRegenerateKey,
     required this.onPortChanged,
     required this.onRefresh,
+    required this.onSetApiKey,
   });
 
   @override
@@ -83,6 +85,35 @@ class _ServerScreenState extends State<ServerScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('API key regenerated.')),
       );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _setKeyManual() async {
+    final ctrl = TextEditingController(text: _apiKey);
+    final v = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Set API key'),
+        content: TextField(
+          controller: ctrl,
+          decoration: const InputDecoration(labelText: 'API key'),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: const Text('Save')),
+        ],
+      ),
+    );
+    if (v == null || v.isEmpty) return;
+    setState(() => _busy = true);
+    try {
+      await widget.onSetApiKey(v);
+      if (!mounted) return;
+      setState(() => _apiKey = v);
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('API key saved')));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -195,6 +226,10 @@ class _ServerScreenState extends State<ServerScreen> {
                       OutlinedButton(
                         onPressed: _busy ? null : _regen,
                         child: const Text('Regenerate'),
+                      ),
+                      OutlinedButton(
+                        onPressed: _busy ? null : _setKeyManual,
+                        child: const Text('Set key'),
                       ),
                     ],
                   ),
