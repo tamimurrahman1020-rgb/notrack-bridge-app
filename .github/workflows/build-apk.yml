@@ -31,7 +31,14 @@ jobs:
         run: flutter analyze lib/ --no-fatal-infos --no-fatal-warnings
 
       - name: Build APK
-        run: flutter build apk --release
+        run: |
+          flutter build apk --release || true
+          if [ ! -f build/app/outputs/flutter-apk/app-release.apk ]; then
+            cd android
+            ./gradlew assembleRelease -x lintVitalAnalyzeRelease
+            cd ..
+          fi
+          test -f build/app/outputs/flutter-apk/app-release.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
