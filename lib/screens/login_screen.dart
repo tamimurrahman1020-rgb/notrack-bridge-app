@@ -36,6 +36,7 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _serverRunning = false;
   String _serverStatus = 'Server stopped';
   Future<void> _sendQueue = Future<void>.value();
+  Timer? _keepAliveTimer;
 
   @override
   void initState() {
@@ -176,6 +177,12 @@ class _LoginScreenState extends State<LoginScreen> {
       );
       await _settings.setEnabled(true);
       await WakelockPlus.enable();
+      _keepAliveTimer?.cancel();
+      _keepAliveTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
+        try {
+          await _controller.runJavaScript(BridgeScripts.requestState());
+        } catch (_) {}
+      });
       if (!mounted) return;
       setState(() {
         _serverRunning = true;
@@ -194,6 +201,8 @@ class _LoginScreenState extends State<LoginScreen> {
     await _apiServer.stop();
     await _settings.setEnabled(false);
     await WakelockPlus.disable();
+    _keepAliveTimer?.cancel();
+    _keepAliveTimer = null;
     if (!mounted) return;
     setState(() {
       _serverRunning = false;
@@ -345,6 +354,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   void dispose() {
+    _keepAliveTimer?.cancel();
     _apiServer.stop();
     super.dispose();
   }
