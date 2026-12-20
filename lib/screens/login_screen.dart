@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
@@ -201,6 +202,7 @@ class _LoginScreenState extends State<LoginScreen> {
     await _apiServer.stop();
     await _settings.setEnabled(false);
     await WakelockPlus.disable();
+    try { await _appChannel.invokeMethod('stopForegroundService'); } catch (_) {}
     _keepAliveTimer?.cancel();
     _keepAliveTimer = null;
     if (!mounted) return;
