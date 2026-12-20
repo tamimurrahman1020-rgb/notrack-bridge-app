@@ -1,0 +1,433 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+import '../services/bridge_service.dart';
+import '../services/local_api_server.dart';
+import '../services/settings_service.dart';
+import 'chat_screen.dart';
+import 'server_screen.dart';
+
+class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  late final WebViewController _controller;
+  bool _loading = true;
+  bool _loggedInHint = false;
+  bool _showWebView = true;
+  String _status = 'Loading notrack.ai...';
+  final List<ChatMessage> _messages = [];
+  String _lastBridgeRaw = '';
+
+  final LocalApiServer _apiServer = LocalApiServer();
+  final SettingsService _settings = SettingsService();
+  String _apiKey = '';
+  int _apiPort = SettingsService.defaultPort;
+  bool _serverRunning = false;
+  String _serverStatus = 'Server stopped';
+  Future<void> _sendQueue = Future<void>.value();
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(const Color(0x00000000))
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onPageStarted: (_) {
+            setState(() {
+              _loading = true;
+              _status = 'Loading page...';
+            });
+          },
+          onPageFinished: (_) async {
+            setState(() {
+              _loading = false;
+              _status = 'Page loaded. Login if needed, then open chat UI.';
+            });
+            await _controller.runJavaScript(BridgeScripts.installObserver());
+            await _controller.runJavaScript(BridgeScripts.requestState());
+          },
+          onWebResourceError: (error) {
+            setState(() {
+              _loading = false;
+              _status = 'Load error: ${error.description}';
+            });
+          },
+        ),
+      )
+      ..addJavaScriptChannel(
+        'Bridge',
+        onMessageReceived: _onBridgeMessage,
+      )
+      ..loadRequest(Uri.parse(BridgeConfig.chatUrl));
+    _initApiServer();
+  }
+
+  void _onBridgeMessage(JavaScriptMessage message) {
+    _lastBridgeRaw = message.message;
+    try {
+      final data = jsonDecode(message.message) as Map<String, dynamic>;
+      final type = data['type'];
+      if (type == 'state') {
+        final loggedIn = data['loggedIn'] == true;
+        setState(() {
+          _loggedInHint = loggedIn;
+          _status = loggedIn
+              ? 'Website ready. You can open the app chat interface.'
+              : 'Please login on the website, then continue.';
+        });
+      } else if (type == 'messages') {
+        final list = (data['messages'] as List? ?? [])
+            .whereType<Map>()
+            .map((m) => ChatMessage(
+                  role: (m['role'] ?? 'unknown').toString(),
+                  text: (m['text'] ?? '').toString(),
+                ))
+            .where((m) => m.text.trim().isNotEmpty)
+            .toList();
+        _mergeMessages(list);
+      } else if (type == 'ready') {
+        _controller.runJavaScript(BridgeScripts.requestState());
+      }
+    } catch (_) {
+      // ignore non-JSON messages
+    }
+  }
+
+  void _mergeMessages(List<ChatMessage> incoming) {
+    // Merge the page's latest messages into our list. Messages we added
+    // locally (sent from the app chat UI) are kept unless the page reports
+    // the same message.
+    setState(() {
+      for (final m in incoming) {
+        if (m.localOnly) continue;
+        final exists = _messages.any(
+          (e) => e.role == m.role && e.text == m.text,
+        );
+        if (!exists) {
+          _messages.add(m);
+        }
+      }
+    });
+  }
+
+  Future<void> _sendToWebsite(String text) async {
+    final js = BridgeScripts.sendMessage(text);
+    final result = await _controller.runJavaScriptReturningResult(js);
+    // Optimistically add user message to local UI if not already visible.
+    setState(() {
+      _messages.add(ChatMessage(role: 'user', text: text, localOnly: true));
+      _status = 'Message sent to website. Waiting for AI reply...';
+    });
+    // Ask for state updates; observer will also push updates.
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    await _controller.runJavaScript(BridgeScripts.requestState());
+    debugPrint('send result: $result');
+  }
+
+  Future<void> _refreshBridge() async {
+    await _controller.runJavaScript(BridgeScripts.installObserver());
+    await _controller.runJavaScript(BridgeScripts.requestState());
+  }
+
+  void _openChatUi() {
+    setState(() {
+      _showWebView = false;
+    });
+  }
+
+  void _openWebsite() {
+    setState(() {
+      _showWebView = true;
+    });
+  }
+
+  Future<void> _initApiServer() async {
+    _apiKey = await _settings.getOrCreateApiKey();
+    _apiPort = await _settings.getPort();
+    final enabled = await _settings.getEnabled();
+    _apiServer.updateApiKey(_apiKey);
+    _apiServer.updateChatHandler(sendPromptAndWaitReply);
+    if (enabled) {
+      await _startServer();
+    } else {
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _startServer() async {
+    try {
+      await _apiServer.start(
+        port: _apiPort,
+        apiKey: _apiKey,
+        chatHandler: sendPromptAndWaitReply,
+      );
+      await _settings.setEnabled(true);
+      if (!mounted) return;
+      setState(() {
+        _serverRunning = true;
+        _serverStatus = 'Server running on port ${_apiServer.port}';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _serverRunning = false;
+        _serverStatus = 'Server start failed: $e';
+      });
+    }
+  }
+
+  Future<void> _stopServer() async {
+    await _apiServer.stop();
+    await _settings.setEnabled(false);
+    if (!mounted) return;
+    setState(() {
+      _serverRunning = false;
+      _serverStatus = 'Server stopped';
+    });
+  }
+
+  Future<void> _toggleServer(bool value) async {
+    if (value) {
+      await _startServer();
+    } else {
+      await _stopServer();
+    }
+  }
+
+  Future<String> _regenerateApiKey() async {
+    _apiKey = await _settings.regenerateApiKey();
+    _apiServer.updateApiKey(_apiKey);
+    if (mounted) setState(() {});
+    return _apiKey;
+  }
+
+  Future<void> _updatePort(int port) async {
+    _apiPort = port;
+    await _settings.setPort(port);
+    if (_serverRunning) {
+      await _startServer();
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<String> _localIp() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      );
+      for (final iface in interfaces) {
+        for (final addr in iface.addresses) {
+          final ip = addr.address;
+          if (ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('172.')) {
+            return ip;
+          }
+        }
+      }
+      for (final iface in interfaces) {
+        if (iface.addresses.isNotEmpty) return iface.addresses.first.address;
+      }
+    } catch (_) {}
+    return '127.0.0.1';
+  }
+
+  Future<void> _openServerScreen() async {
+    final ip = await _localIp();
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ServerScreen(
+          serverRunning: _serverRunning,
+          serverStatus: _serverStatus,
+          apiKey: _apiKey,
+          port: _apiPort,
+          localIp: ip,
+          logs: _apiServer.logs,
+          onToggleServer: _toggleServer,
+          onRegenerateKey: _regenerateApiKey,
+          onPortChanged: _updatePort,
+          onRefresh: () async {
+            await _refreshBridge();
+            if (mounted) setState(() {});
+          },
+        ),
+      ),
+    );
+    if (mounted) setState(() {});
+  }
+
+  /// Sends a prompt to the website chat and waits for the assistant reply.
+  /// Serialized so concurrent API calls don't collide.
+  Future<String> sendPromptAndWaitReply(String prompt, {Duration timeout = const Duration(seconds: 180)}) {
+    final completer = Completer<String>();
+    _sendQueue = _sendQueue.catchError((_) {}).then((_) async {
+      try {
+        final result = await _sendPromptAndWaitReplyInternal(prompt, timeout: timeout);
+        if (!completer.isCompleted) completer.complete(result);
+      } catch (e, st) {
+        if (!completer.isCompleted) completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<String> _sendPromptAndWaitReplyInternal(String prompt, {required Duration timeout}) async {
+    final before = List<ChatMessage>.from(_messages);
+    final beforeLastAssistant = _lastAssistantText(before);
+
+    await _sendToWebsite(prompt);
+    // Give the page a moment to register the message.
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+
+    final deadline = DateTime.now().add(timeout);
+    String lastSeen = '';
+    int stableTicks = 0;
+
+    while (DateTime.now().isBefore(deadline)) {
+      await _controller.runJavaScript(BridgeScripts.requestState());
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+
+      final currentAssistant = _lastAssistantText(_messages);
+      if (currentAssistant.isNotEmpty && currentAssistant != beforeLastAssistant) {
+        if (currentAssistant == lastSeen) {
+          stableTicks++;
+        } else {
+          lastSeen = currentAssistant;
+          stableTicks = 0;
+        }
+        // Consider reply complete when text is stable for ~2 polls.
+        if (stableTicks >= 2) {
+          return currentAssistant;
+        }
+      }
+    }
+
+    final finalAssistant = _lastAssistantText(_messages);
+    if (finalAssistant.isNotEmpty && finalAssistant != beforeLastAssistant) {
+      return finalAssistant;
+    }
+    throw TimeoutException('Timed out waiting for AI reply from notrack.ai');
+  }
+
+  String _lastAssistantText(List<ChatMessage> messages) {
+    for (var i = messages.length - 1; i >= 0; i--) {
+      final m = messages[i];
+      if (m.role == 'assistant' && m.text.trim().isNotEmpty) {
+        return m.text.trim();
+      }
+    }
+    return '';
+  }
+
+  @override
+  void dispose() {
+    _apiServer.stop();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('NoTrack Bridge'),
+        actions: [
+          IconButton(
+            tooltip: 'API Server',
+            onPressed: _openServerScreen,
+            icon: Icon(_serverRunning ? Icons.dns : Icons.dns_outlined),
+          ),
+          IconButton(
+            tooltip: 'Refresh bridge',
+            onPressed: _refreshBridge,
+            icon: const Icon(Icons.sync),
+          ),
+          IconButton(
+            tooltip: _showWebView ? 'Open chat UI' : 'Open website',
+            onPressed: _showWebView ? _openChatUi : _openWebsite,
+            icon: Icon(_showWebView ? Icons.chat_bubble_outline : Icons.public),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Material(
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    _loggedInHint ? Icons.check_circle : Icons.info_outline,
+                    size: 18,
+                    color: _loggedInHint ? Colors.green : null,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _status,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                  if (_loading)
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          Expanded(
+            child: Stack(
+              children: [
+                Offstage(
+                  offstage: !_showWebView,
+                  child: WebViewWidget(controller: _controller),
+                ),
+                Offstage(
+                  offstage: _showWebView,
+                  child: ChatScreen(
+                    messages: _messages,
+                    onSend: _sendToWebsite,
+                    onOpenWebsite: _openWebsite,
+                    onRefresh: _refreshBridge,
+                    lastBridgeRaw: _lastBridgeRaw,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (_showWebView && _loggedInHint)
+            SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _openChatUi,
+                    icon: const Icon(Icons.chat),
+                    label: const Text('Login done? Open app chat UI'),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
