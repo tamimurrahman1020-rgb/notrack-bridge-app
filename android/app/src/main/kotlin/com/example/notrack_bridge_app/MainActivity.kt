@@ -29,6 +29,18 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "isAndroid" -> result.success(true)
+                "requestIgnoreBatteryOptimizations" -> {
+                    try {
+                        val intent = android.content.Intent(
+                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+                        )
+                        intent.data = android.net.Uri.parse("package:$packageName")
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("BATTERY_FAILED", e.message, null)
+                    }
+                }
                 else -> result.notImplemented()
             }
         }

@@ -180,6 +180,7 @@ class _LoginScreenState extends State<LoginScreen> {
       await _settings.setEnabled(true);
       await WakelockPlus.enable();
       try { await _appChannel.invokeMethod('startForegroundService'); } catch (_) {}
+      try { await _appChannel.invokeMethod('requestIgnoreBatteryOptimizations'); } catch (_) {}
       _keepAliveTimer?.cancel();
       _keepAliveTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
         try {
