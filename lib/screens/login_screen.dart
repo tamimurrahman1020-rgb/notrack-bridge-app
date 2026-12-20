@@ -32,6 +32,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
   final LocalApiServer _apiServer = LocalApiServer();
   final SettingsService _settings = SettingsService();
+  static const MethodChannel _appChannel = MethodChannel('notrack_bridge/app');
   String _apiKey = '';
   int _apiPort = SettingsService.defaultPort;
   bool _serverRunning = false;
@@ -178,6 +179,7 @@ class _LoginScreenState extends State<LoginScreen> {
       );
       await _settings.setEnabled(true);
       await WakelockPlus.enable();
+      try { await _appChannel.invokeMethod('startForegroundService'); } catch (_) {}
       _keepAliveTimer?.cancel();
       _keepAliveTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
         try {
