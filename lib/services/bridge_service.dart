@@ -214,14 +214,24 @@ class BridgeScripts {
       const input = findInput();
       if (!input) return JSON.stringify({ ok: false, error: 'input_not_found' });
 
+      let submitted = false;
+      try {
+        const form = input.closest('form');
+        if (form) {
+          form.addEventListener('submit', function () { submitted = true; });
+        }
+      } catch (e) {}
+
       function acceptedNow() {
         try {
-          if (input.value === '') return true;
           if (input.disabled) return true;
-          const stop = document.getElementById('stopBtn');
-          if (stop && !stop.hidden) return true;
-          const go = document.getElementById('goBtn');
-          if (go && (go.hidden || go.disabled)) return true;
+        } catch (e) {}
+        // Accepted when the field was cleared, the input was disabled, or a
+        // submit event already reached the form (the site may restore the
+        // text into the field for a moment after sending).
+        if (submitted) return true;
+        try {
+          if (input.value === '') return true;
         } catch (e) {}
         return false;
       }

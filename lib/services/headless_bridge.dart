@@ -475,10 +475,29 @@ class HeadlessBridge {
       sendResult = await trySend();
     }
     if (sendResult['ok'] != true) {
-      final err = (sendResult['error'] ?? 'unknown error').toString();
-      final summary = await _pageSummary();
-      throw BridgeRequestException(
-          'Failed to send message to notrack.ai chat: $err. $summary');
+      var err = (sendResult['error'] ?? 'unknown error').toString();
+      // The site can ignore the submit while it is busy or an upload is in
+      // progress; the text stays in the input field. Wait for the site to
+      // become idle, then retry the send once (only if the text is still
+      // pending in the input).
+      if (err == 'site_ignored_submit' && await _inputHasPendingText()) {
+        _log('site ignored submit; waiting for idle before retry');
+        final idleDeadline = DateTime.now().add(const Duration(seconds: 30));
+        while (DateTime.now().isBefore(idleDeadline)) {
+          try {
+            final cur = await snapshot();
+            if (!cur.busy) break;
+          } catch (_) {}
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        }
+        sendResult = await trySend();
+        err = (sendResult['error'] ?? 'unknown error').toString();
+      }
+      if (sendResult['ok'] != true) {
+        final summary = await _pageSummary();
+        throw BridgeRequestException(
+            'Failed to send message to notrack.ai chat: $err. $summary');
+      }
     }
     _log('message sent to background webview (${prompt.length} chars)');
 
@@ -545,6 +564,18 @@ class HeadlessBridge {
   List<String> _newErrors(List<String> baseline, List<String> current) {
     if (current.length <= baseline.length) return const [];
     return current.sublist(baseline.length);
+  }
+
+  /// Whether the chat input still holds unsubmitted text (the site ignored
+  /// the submit, e.g. while busy).
+  Future<bool> _inputHasPendingText() async {
+    try {
+      final raw = await _eval(
+          "(function(){const el=document.getElementById('field')||document.querySelector('textarea:not([readonly])');return el?(el.value||'').trim().length>0:false;})()");
+      return raw.trim() == 'true';
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<String> _pageSummary() async {

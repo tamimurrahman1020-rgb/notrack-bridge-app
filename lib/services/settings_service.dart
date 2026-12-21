@@ -11,7 +11,7 @@ class SettingsService {
 
   /// Fixed bridge API key shared with the OpenCode provider configuration.
   static const String defaultApiKey =
-      'nb_gnpNaSLIBeETVvMCSVRrpuO5hJWSmQ48dvLjiYww';
+      'nb_opW5A2OejpqHP3CNTjRA2q7gMYbUGjVJnrVjZXiS';
 
   Future<SharedPreferences> get _prefs async => SharedPreferences.getInstance();
 
