@@ -16,6 +16,11 @@ class LocalApiServer {
   Future<Map<String, dynamic>> Function()? debugProvider;
   Future<String> Function(String script)? evalHandler;
 
+  /// Optional hooks for the web dashboard / remote browser control.
+  Future<List<int>> Function()? screenshotProvider;
+  Future<void> Function(Map<String, dynamic> action)? inputHandler;
+  String dashboardTitle = 'NoTrack Bridge';
+
   bool get isRunning => _server != null;
   int? get port => _server?.port;
   List<Map<String, dynamic>> get logs => List.unmodifiable(_logs);
@@ -87,6 +92,30 @@ class LocalApiServer {
           'running': true,
           'model': modelName,
         });
+        return;
+      }
+
+      // Web dashboard (handles its own auth / login page).
+      if (req.method == 'GET' && (path == '/' || path == '/dashboard')) {
+        await _serveDashboard(req);
+        return;
+      }
+      if (req.method == 'POST' && path == '/api/login') {
+        final body = await _readJsonBody(req);
+        final key = (body['key'] ?? '').toString().trim();
+        if (key.isNotEmpty && key == _apiKey) {
+          req.response.headers.set('Set-Cookie',
+              'ntoken=${Uri.encodeComponent(key)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000');
+          await _json(req, 200, {'ok': true});
+        } else {
+          await _json(req, 401, {'ok': false, 'error': 'Invalid key'});
+        }
+        return;
+      }
+      if (req.method == 'POST' && path == '/api/logout') {
+        req.response.headers.set(
+            'Set-Cookie', 'ntoken=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+        await _json(req, 200, {'ok': true});
         return;
       }
 
@@ -169,6 +198,72 @@ class LocalApiServer {
         return;
       }
 
+      // --- Web dashboard (authed) ---
+      if (req.method == 'GET' && path == '/api/screenshot') {
+        if (!_isAuthorized(req)) {
+          await _json(req, 401, {'error': {'message': 'Unauthorized'}});
+          return;
+        }
+        final provider = screenshotProvider;
+        if (provider == null) {
+          await _json(req, 503, {'error': {'message': 'Screenshot not available'}});
+          return;
+        }
+        try {
+          final bytes = await provider().timeout(const Duration(seconds: 20));
+          req.response.statusCode = 200;
+          req.response.headers.set('Content-Type', 'image/jpeg');
+          req.response.headers.set('Cache-Control', 'no-store');
+          req.response.add(bytes);
+          await req.response.close();
+        } catch (e) {
+          await _json(req, 500, {'error': {'message': e.toString()}});
+        }
+        return;
+      }
+      if (req.method == 'POST' && path == '/api/input') {
+        if (!_isAuthorized(req)) {
+          await _json(req, 401, {'ok': false, 'error': 'Unauthorized'});
+          return;
+        }
+        final handler = inputHandler;
+        if (handler == null) {
+          await _json(req, 503, {'ok': false, 'error': 'Input not available'});
+          return;
+        }
+        try {
+          final body = await _readJsonBody(req);
+          await handler(body).timeout(const Duration(seconds: 15));
+          await _json(req, 200, {'ok': true});
+        } catch (e) {
+          await _json(req, 200, {'ok': false, 'error': e.toString()});
+        }
+        return;
+      }
+      if (req.method == 'GET' && path == '/api/status') {
+        if (!_isAuthorized(req)) {
+          await _json(req, 401, {'error': {'message': 'Unauthorized'}});
+          return;
+        }
+        Map<String, dynamic> info = {};
+        final provider = debugProvider;
+        if (provider != null) {
+          try {
+            info = Map<String, dynamic>.from(await provider());
+          } catch (e) {
+            info = {'error': e.toString()};
+          }
+        }
+        await _json(req, 200, {
+          'ok': true,
+          'time': DateTime.now().toIso8601String(),
+          'model': modelName,
+          'serverLogs': logs,
+          ...info,
+        });
+        return;
+      }
+
       await _json(req, 404, {
         'error': {
           'message': 'Not found. Use POST /v1/chat/completions',
@@ -195,6 +290,15 @@ class LocalApiServer {
     // Also allow x-api-key
     final x = req.headers.value('x-api-key') ?? '';
     if (x.isNotEmpty) return x == _apiKey;
+    // Cookie session (web dashboard)
+    final cookieHeader = req.headers.value('cookie') ?? '';
+    for (final part in cookieHeader.split(';')) {
+      final trimmed = part.trim();
+      if (trimmed.startsWith('ntoken=')) {
+        final token = Uri.decodeComponent(trimmed.substring('ntoken='.length));
+        if (token == _apiKey && _apiKey.isNotEmpty) return true;
+      }
+    }
     return false;
   }
 
@@ -805,5 +909,206 @@ class LocalApiServer {
     final t = s.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (t.length <= 120) return t;
     return '${t.substring(0, 120)}...';
+  }
+
+  Future<void> _serveDashboard(HttpRequest req) async {
+    final authed = _isAuthorized(req);
+    req.response.statusCode = 200;
+    req.response.headers.set('Content-Type', 'text/html; charset=utf-8');
+    req.response.headers.set('Cache-Control', 'no-store');
+    req.response.write(_dashboardHtml(authed: authed, title: dashboardTitle));
+    await req.response.close();
+  }
+
+  String _dashboardHtml({required bool authed, required String title}) {
+    final safeTitle = const HtmlEscape().convert(title);
+    return '''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>$safeTitle</title>
+<style>
+  :root{--bg:#0b1220;--card:#121b2e;--muted:#93a4c7;--text:#e8eefc;--accent:#4f8cff;--ok:#2ecc71;--bad:#ff6b6b;--line:#22304f}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+  header{padding:14px 16px;border-bottom:1px solid var(--line);display:flex;gap:10px;align-items:center;justify-content:space-between;position:sticky;top:0;background:rgba(11,18,32,.92);backdrop-filter:blur(6px)}
+  h1{font-size:16px;margin:0} .muted{color:var(--muted);font-size:12px}
+  main{padding:14px;display:grid;gap:14px;grid-template-columns:1fr} @media(min-width:1000px){main{grid-template-columns:1.1fr .9fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+  .card h2{margin:0 0 10px 0;font-size:14px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  input,button,textarea{font:inherit} input,textarea{background:#0c1526;color:var(--text);border:1px solid #314467;border-radius:8px;padding:9px 10px}
+  input{min-width:0} button{background:#1a2742;color:var(--text);border:1px solid #35507e;border-radius:8px;padding:9px 12px;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:white} button:disabled{opacity:.5;cursor:default}
+  #shotWrap{background:#060b14;border:1px solid var(--line);border-radius:10px;min-height:260px;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}
+  #shot{max-width:100%;width:100%;height:auto;display:block;cursor:crosshair}
+  #status{white-space:pre-wrap;font-size:12px;line-height:1.45;color:#d7e3ff;max-height:280px;overflow:auto}
+  #logs{white-space:pre-wrap;font-size:11px;line-height:1.4;color:#c8d6f2;max-height:260px;overflow:auto}
+  .pill{display:inline-block;padding:3px 8px;border-radius:999px;font-size:11px;border:1px solid var(--line);background:#0c1526}
+  .ok{color:var(--ok)} .bad{color:var(--bad)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .field{display:flex;flex-direction:column;gap:4px} label{font-size:12px;color:var(--muted)}
+  .small{font-size:12px;color:var(--muted)}
+  #loginBox{max-width:420px;margin:40px auto;padding:18px}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>$safeTitle</h1><div class="muted">Local web dashboard (no Android app needed)</div></div>
+  <div class="row"><span id="authState" class="pill">${authed ? 'logged in' : 'locked'}</span><button id="logoutBtn" ${authed ? '' : 'style="display:none"'}>Logout</button></div>
+</header>
+
+<div id="loginBox" class="card" style="${authed ? 'display:none' : ''}">
+  <h2>Login</h2>
+  <div class="small" style="margin-bottom:10px">Enter the bridge API key to open the dashboard.</div>
+  <div class="row">
+    <input id="keyInput" type="password" placeholder="API key (nb_...)" style="flex:1"/>
+    <button class="primary" id="loginBtn">Login</button>
+  </div>
+  <div id="loginErr" class="small bad" style="margin-top:8px"></div>
+</div>
+
+<main id="app" style="${authed ? '' : 'display:none'}">
+  <section class="card">
+    <h2>Browser (remote view) — login / use notrack.ai here</h2>
+    <div class="small" style="margin-bottom:8px">Tap the screenshot to click. Use the text box to type. This controls the real headless browser session.</div>
+    <div id="shotWrap"><img id="shot" alt="Browser screenshot"/></div>
+    <div class="row" style="margin-top:10px">
+      <input id="typeInput" placeholder="Type text into focused field..." style="flex:1"/>
+      <button id="typeBtn">Type</button>
+      <button id="enterBtn">Enter</button>
+      <button id="backBtn">Backspace</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="navInput" placeholder="https://notrack.ai/chat" style="flex:1"/>
+      <button id="navBtn">Go</button>
+      <button id="reloadBtn">Reload bridge</button>
+      <button id="refreshShotBtn">Refresh view</button>
+    </div>
+    <div class="small" id="shotInfo" style="margin-top:6px"></div>
+  </section>
+
+  <section class="card">
+    <h2>Status</h2>
+    <div class="row" style="margin-bottom:8px">
+      <span id="pillRunning" class="pill">running: ?</span>
+      <span id="pillReady" class="pill">ready: ?</span>
+      <span id="pillLoggedIn" class="pill">logged in: ?</span>
+      <span id="pillBusy" class="pill">busy: ?</span>
+    </div>
+    <div id="status">Loading...</div>
+    <h2 style="margin-top:12px">Recent server logs</h2>
+    <div id="logs"></div>
+  </section>
+</main>
+
+<script>
+const authed = ${authed ? 'true' : 'false'};
+const q = (id)=>document.getElementById(id);
+async function api(path, opts={}){
+  const r = await fetch(path, {headers:{'Content-Type':'application/json', ...(opts.headers||{})}, credentials:'same-origin', ...opts});
+  const ct = r.headers.get('content-type')||'';
+  if(ct.includes('application/json')) return {ok:r.ok, status:r.status, data: await r.json()};
+  return {ok:r.ok, status:r.status, data: await r.text()};
+}
+function esc(s){return (s??'').toString().replace(/[&<>"']/g, c=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));}
+
+if(q('loginBtn')) q('loginBtn').onclick = async ()=>{
+  q('loginErr').textContent='';
+  const key = q('keyInput').value.trim();
+  const res = await api('/api/login',{method:'POST', body: JSON.stringify({key})});
+  if(res.ok && res.data && res.data.ok){ location.reload(); }
+  else { q('loginErr').textContent = (res.data && res.data.error) || 'Login failed'; }
+};
+if(q('logoutBtn')) q('logoutBtn').onclick = async ()=>{ await api('/api/logout',{method:'POST', body:'{}'}); location.reload(); };
+
+async function loadStatus(){
+  if(!${authed ? 'true' : 'false'}) return;
+  try{
+    const res = await api('/api/status');
+    if(res.status===401){ location.reload(); return; }
+    const d = res.data || {};
+    const p = d.page || {};
+    q('pillRunning').textContent = 'running: ' + !!d.running;
+    q('pillReady').textContent = 'ready: ' + !!d.ready;
+    q('pillLoggedIn').textContent = 'site logged in: ' + !!d.loggedIn;
+    q('pillBusy').textContent = 'busy: ' + !!p.busy;
+    q('pillLoggedIn').className = 'pill ' + (d.loggedIn ? 'ok':'bad');
+    const snap = d.lastSnapshot || {};
+    const lines = [
+      'time: ' + (d.time||''),
+      'url: ' + (p.url||snap.url||''),
+      'title: ' + (p.title||snap.title||''),
+      'messages: ' + (p.messages ? p.messages.length : (snap.messageCount ?? '?')),
+      'lastError: ' + (d.lastError||''),
+      'cdpConnected: ' + d.cdpConnected + '  chromiumRunning: ' + d.chromiumRunning,
+    ];
+    const msgs = (p.messages||[]).slice(-6);
+    if(msgs.length){
+      lines.push('', 'Last messages:');
+      for(const m of msgs){ lines.push('- ['+m.role+'] ' + (m.text||'').slice(0,220)); }
+    }
+    q('status').textContent = lines.join('\\n');
+    const logs = (d.serverLogs||[]).slice(-20);
+    q('logs').textContent = logs.map(l=>JSON.stringify(l)).join('\\n');
+  }catch(e){ q('status').textContent = 'Status error: ' + e; }
+}
+
+let shotBusy=false;
+async function refreshShot(){
+  if(!${authed ? 'true' : 'false'} || shotBusy) return;
+  shotBusy=true;
+  try{
+    const r = await fetch('/api/screenshot?ts='+Date.now(), {credentials:'same-origin'});
+    if(r.status===401){ location.reload(); return; }
+    if(!r.ok){ q('shotInfo').textContent = 'Screenshot error: ' + r.status; return; }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const img = q('shot');
+    const old = img.dataset.url;
+    img.src = url; img.dataset.url = url;
+    if(old) URL.revokeObjectURL(old);
+    q('shotInfo').textContent = 'Screenshot updated ' + new Date().toLocaleTimeString();
+  }catch(e){ q('shotInfo').textContent = 'Screenshot error: ' + e; }
+  finally{ shotBusy=false; }
+}
+
+if(q('shot')) q('shot').onclick = async (ev)=>{
+  const img=q('shot'); if(!img.naturalWidth) return;
+  const rect = img.getBoundingClientRect();
+  const x = (ev.clientX - rect.left) * (img.naturalWidth / rect.width);
+  const y = (ev.clientY - rect.top) * (img.naturalHeight / rect.height);
+  await api('/api/input',{method:'POST', body: JSON.stringify({action:'click', x, y})});
+  setTimeout(refreshShot, 600);
+};
+if(q('typeBtn')) q('typeBtn').onclick = async ()=>{
+  const text=q('typeInput').value; if(!text) return;
+  await api('/api/input',{method:'POST', body: JSON.stringify({action:'type', text})});
+  q('typeInput').value='';
+  setTimeout(refreshShot, 500);
+};
+if(q('enterBtn')) q('enterBtn').onclick = async ()=>{ await api('/api/input',{method:'POST', body: JSON.stringify({action:'key', key:'Enter'})}); setTimeout(refreshShot, 700); };
+if(q('backBtn')) q('backBtn').onclick = async ()=>{ await api('/api/input',{method:'POST', body: JSON.stringify({action:'key', key:'Backspace'})}); setTimeout(refreshShot, 400); };
+if(q('navBtn')) q('navBtn').onclick = async ()=>{
+  const url=q('navInput').value.trim(); if(!url) return;
+  q('shotInfo').textContent='Navigating...';
+  await api('/api/input',{method:'POST', body: JSON.stringify({action:'navigate', url})});
+  setTimeout(()=>{ refreshShot(); loadStatus(); }, 2500);
+};
+if(q('reloadBtn')) q('reloadBtn').onclick = async ()=>{
+  q('shotInfo').textContent='Reloading bridge...';
+  await api('/api/input',{method:'POST', body: JSON.stringify({action:'reload'})});
+  setTimeout(()=>{ refreshShot(); loadStatus(); }, 2500);
+};
+if(q('refreshShotBtn')) q('refreshShotBtn').onclick = refreshShot;
+
+if(${authed ? 'true' : 'false'}){
+  loadStatus(); refreshShot();
+  setInterval(loadStatus, 5000);
+  setInterval(refreshShot, 4000);
+}
+</script>
+</body>
+</html>''';
   }
 }

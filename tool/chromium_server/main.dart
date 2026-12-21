@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import '../../lib/services/bridge_service.dart';
 import '../../lib/services/local_api_server.dart';
 import 'chromium_bridge.dart';
 
@@ -64,8 +65,43 @@ Future<void> main(List<String> args) async {
   await bridge.start();
 
   final server = LocalApiServer();
+  server.dashboardTitle = 'NoTrack Bridge Server';
   server.debugProvider = bridge.debugInfo;
   server.evalHandler = bridge.evalRaw;
+  server.screenshotProvider = bridge.screenshot;
+  server.inputHandler = (action) async {
+    final type = (action['action'] ?? '').toString();
+    switch (type) {
+      case 'click':
+        final x = (action['x'] as num).toDouble();
+        final y = (action['y'] as num).toDouble();
+        await bridge.click(x, y);
+      case 'type':
+        final text = (action['text'] ?? '').toString();
+        if (text.isNotEmpty) await bridge.typeText(text);
+      case 'key':
+        final key = (action['key'] ?? '').toString();
+        final mods = (action['modifiers'] as List? ?? const [])
+            .map((e) => e.toString())
+            .toList();
+        if (key.isNotEmpty) await bridge.pressKey(key, modifiers: mods);
+      case 'navigate':
+        final target = (action['url'] ?? '').toString().trim();
+        if (target.isNotEmpty) {
+          await bridge.navigate(target);
+          // Give the page time to load, then install the bridge script so the
+          // generic chat bridge works on other sites too.
+          await Future<void>.delayed(const Duration(seconds: 4));
+          try {
+            await bridge.evalRaw(BridgeScripts.installObserver(headless: true));
+          } catch (_) {}
+        }
+      case 'reload':
+        await bridge.reload();
+      default:
+        throw ArgumentError('Unknown input action: $type');
+    }
+  };
   await server.start(
     port: port,
     apiKey: apiKey,

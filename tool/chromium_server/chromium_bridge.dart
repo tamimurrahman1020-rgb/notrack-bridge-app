@@ -579,6 +579,39 @@ class ChromiumBridge {
     return '';
   }
 
+  Future<List<int>> screenshot() async {
+    final cdp = _cdp;
+    if (cdp == null || cdp.isClosed) {
+      throw StateError('Chromium bridge is not connected');
+    }
+    return cdp.screenshot(format: 'jpeg', quality: 70);
+  }
+
+  Future<void> click(double x, double y) async {
+    final cdp = _cdp;
+    if (cdp == null || cdp.isClosed) throw StateError('Not connected');
+    await cdp.click(x, y);
+  }
+
+  Future<void> typeText(String text) async {
+    final cdp = _cdp;
+    if (cdp == null || cdp.isClosed) throw StateError('Not connected');
+    await cdp.insertText(text);
+  }
+
+  Future<void> pressKey(String key, {List<String> modifiers = const []}) async {
+    final cdp = _cdp;
+    if (cdp == null || cdp.isClosed) throw StateError('Not connected');
+    await cdp.pressKey(key, modifiers: modifiers);
+  }
+
+  Future<void> navigate(String targetUrl) async {
+    final cdp = _cdp;
+    if (cdp == null || cdp.isClosed) throw StateError('Not connected');
+    await cdp.send('Page.navigate', {'url': targetUrl});
+    _log('navigate: $targetUrl');
+  }
+
   Future<void> stop() async {
     _started = false;
     _ready = false;
