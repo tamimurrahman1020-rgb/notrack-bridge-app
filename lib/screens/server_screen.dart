@@ -8,11 +8,13 @@ class ServerScreen extends StatefulWidget {
   final int port;
   final String localIp;
   final List<Map<String, dynamic>> logs;
+  final String backgroundStatus;
   final Future<void> Function(bool value) onToggleServer;
   final Future<String> Function() onRegenerateKey;
   final Future<void> Function(int port) onPortChanged;
   final Future<void> Function() onRefresh;
   final Future<void> Function(String key) onSetApiKey;
+  final Future<String> Function() onReconnectBackground;
 
   const ServerScreen({
     super.key,
@@ -27,6 +29,8 @@ class ServerScreen extends StatefulWidget {
     required this.onPortChanged,
     required this.onRefresh,
     required this.onSetApiKey,
+    required this.backgroundStatus,
+    required this.onReconnectBackground,
   });
 
   @override
@@ -38,6 +42,7 @@ class _ServerScreenState extends State<ServerScreen> {
   late String _apiKey;
   late int _port;
   late TextEditingController _portController;
+  late String _bgStatus;
   bool _showKey = false;
   bool _busy = false;
 
@@ -47,6 +52,7 @@ class _ServerScreenState extends State<ServerScreen> {
     _running = widget.serverRunning;
     _apiKey = widget.apiKey;
     _port = widget.port;
+    _bgStatus = widget.backgroundStatus;
     _portController = TextEditingController(text: _port.toString());
   }
 
@@ -136,6 +142,20 @@ class _ServerScreenState extends State<ServerScreen> {
     }
   }
 
+  Future<void> _reconnectBackground() async {
+    setState(() => _busy = true);
+    try {
+      final status = await widget.onReconnectBackground();
+      if (!mounted) return;
+      setState(() => _bgStatus = status);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(status)),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final logs = widget.logs.reversed.take(50).toList();
@@ -195,6 +215,32 @@ class _ServerScreenState extends State<ServerScreen> {
                       const SizedBox(width: 12),
                       Text('Local IP: ${widget.localIp}'),
                     ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Background bridge', style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  Text(_bgStatus),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'An invisible WebView keeps the notrack.ai chat open while you use OpenCode. '
+                    'The foreground service keeps the process alive when the app is minimized; '
+                    'if the session expires or the page was closed, reconnect here.',
+                  ),
+                  const SizedBox(height: 10),
+                  FilledButton.tonalIcon(
+                    onPressed: _busy ? null : _reconnectBackground,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Reconnect background bridge'),
                   ),
                 ],
               ),

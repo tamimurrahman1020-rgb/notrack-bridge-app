@@ -1,7 +1,6 @@
 /// JavaScript helpers injected into the notrack.ai chat page.
 ///
 /// The selectors are heuristic because notrack.ai has no public API.
-/// If the site changes, update the selectors in [BridgeConfig].
 class BridgeConfig {
   static const String chatUrl = 'https://notrack.ai/chat';
 
@@ -31,18 +30,27 @@ class BridgeConfig {
 }
 
 class BridgeScripts {
-  /// Installs a MutationObserver that forwards new/updated AI messages to Flutter.
-  /// It also reports basic page state for login detection.
-  static String installObserver() {
+  /// Installs helper functions into the page.
+  ///
+  /// In normal (visible) mode it also installs a MutationObserver that pushes
+  /// updates through `window.Bridge.postMessage` (webview_flutter channel).
+  ///
+  /// In headless mode (native background WebView) no observer is installed;
+  /// Flutter polls [snapshot] instead, which works even while the UI is in
+  /// the background.
+  static String installObserver({bool headless = false}) {
+    final headlessLiteral = headless ? 'true' : 'false';
     return r'''
 (function() {
   if (window.__ntBridgeInstalled) return true;
+  if (!document.documentElement) return false;
   window.__ntBridgeInstalled = true;
   window.__ntLastSent = window.__ntLastSent || '';
+  var HEADLESS_MODE = __HEADLESS__;
 
   function post(payload) {
     try {
-      if (window.Bridge && window.Bridge.postMessage) {
+      if (!HEADLESS_MODE && window.Bridge && window.Bridge.postMessage) {
         window.Bridge.postMessage(JSON.stringify(payload));
       }
     } catch (e) {}
@@ -50,6 +58,13 @@ class BridgeScripts {
 
   function visible(el) {
     if (!el) return false;
+    if (HEADLESS_MODE) {
+      try {
+        const s = window.getComputedStyle(el);
+        if (s && (s.display === 'none' || s.visibility === 'hidden')) return false;
+      } catch (e) {}
+      return true;
+    }
     const r = el.getBoundingClientRect();
     const s = window.getComputedStyle(el);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
@@ -100,18 +115,13 @@ class BridgeScripts {
     return buttons.length ? buttons[buttons.length - 1] : null;
   }
 
-  function textOf(el) {
-    if (!el) return '';
-    return (el.innerText || el.textContent || '').trim();
-  }
-
   function isLoggedIn() {
     // Heuristic: presence of chat input usually means chat UI is usable.
     // Also look for common account indicators.
     const input = findInput();
-    const accountText = document.body ? (document.body.innerText || '') : '';
-    const hasSignIn = /sign in free|sign in/i.test(accountText);
-    const hasAccountHints = /sign out|logout|log out|profile|settings/i.test(accountText);
+    const bodyText = document.body ? (document.body.innerText || '') : '';
+    const hasSignIn = /sign in free|sign in/i.test(bodyText);
+    const hasAccountHints = /sign out|logout|log out|profile|settings/i.test(bodyText);
     return !!input && (!hasSignIn || hasAccountHints);
   }
 
@@ -134,7 +144,7 @@ class BridgeScripts {
       let txt = body ? (body.innerText || body.textContent || '').trim() : (r.innerText || '').trim();
       if (!txt || txt.length < 1) continue;
       if (items.length && items[items.length - 1].text === txt) continue;
-      items.push({ role, text: txt });
+      items.push({ role: role, text: txt });
     }
     return items.slice(-50);
   }
@@ -163,7 +173,10 @@ class BridgeScripts {
 
       input.focus();
       if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
-        const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement && input.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype, 'value');
+        const proto = input.tagName === 'TEXTAREA'
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+        const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value');
         if (nativeSetter && nativeSetter.set) {
           nativeSetter.set.call(input, text);
         } else {
@@ -202,37 +215,59 @@ class BridgeScripts {
     return true;
   };
 
-  const observer = new MutationObserver(function() {
-    // debounce-ish: schedule micro emit
-    clearTimeout(window.__ntEmitTimer);
-    window.__ntEmitTimer = setTimeout(function() {
-      emitState();
-      emitMessages();
-    }, 300);
-  });
+  window.__ntBridgeSnapshot = function() {
+    try {
+      return JSON.stringify({
+        ok: true,
+        loggedIn: isLoggedIn(),
+        hasInput: !!findInput(),
+        hasSend: !!findSendButton(),
+        url: location.href,
+        title: document.title || '',
+        messages: collectMessages()
+      });
+    } catch (e) {
+      return JSON.stringify({ ok: false, error: String(e) });
+    }
+  };
 
-  observer.observe(document.documentElement || document.body, {
-    childList: true,
-    subtree: true,
-    characterData: true
-  });
-
-  emitState();
-  emitMessages();
-  setInterval(function() { emitState(); }, 2000);
-  post({ type: 'ready' });
+  if (!HEADLESS_MODE) {
+    const observer = new MutationObserver(function() {
+      clearTimeout(window.__ntEmitTimer);
+      window.__ntEmitTimer = setTimeout(function() {
+        emitState();
+        emitMessages();
+      }, 300);
+    });
+    try {
+      observer.observe(document.documentElement || document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true
+      });
+    } catch (e) {}
+    setInterval(function() { emitState(); }, 2000);
+    emitState();
+    emitMessages();
+    post({ type: 'ready' });
+  }
   return true;
 })();
-''';
+'''.replaceAll('__HEADLESS__', headlessLiteral);
   }
 
   static String sendMessage(String text) {
     final escaped = _jsString(text);
-    return "window.__ntBridgeSend($escaped);";
+    return "(function(){try{if(!window.__ntBridgeSend)return JSON.stringify({ok:false,error:'not_ready'});return window.__ntBridgeSend($escaped);}catch(e){return JSON.stringify({ok:false,error:String(e)});}})();";
   }
 
   static String requestState() {
     return "window.__ntBridgeGetState && window.__ntBridgeGetState();";
+  }
+
+  /// Pollable snapshot of the page state, returned as a JSON string.
+  static String snapshot() {
+    return "(function(){try{if(!window.__ntBridgeSnapshot)return JSON.stringify({ok:false,error:'not_ready'});return window.__ntBridgeSnapshot();}catch(e){return JSON.stringify({ok:false,error:String(e)});}})();";
   }
 
   static String _jsString(String value) {
@@ -240,7 +275,10 @@ class BridgeScripts {
         .replaceAll('\\', r'\\')
         .replaceAll("'", r"\'")
         .replaceAll('\n', r'\n')
-        .replaceAll('\r', r'\r');
+        .replaceAll('\r', r'\r')
+        .replaceAll('\t', r'\t')
+        .replaceAll('\u2028', r'\u2028')
+        .replaceAll('\u2029', r'\u2029');
     return "'$escaped'";
   }
 }

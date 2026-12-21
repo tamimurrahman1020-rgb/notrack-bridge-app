@@ -2,13 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import '../models/chat_message.dart';
 import '../services/bridge_service.dart';
+import '../services/headless_bridge.dart';
 import '../services/local_api_server.dart';
 import '../services/settings_service.dart';
 import 'chat_screen.dart';
@@ -21,7 +22,7 @@ class LoginScreen extends StatefulWidget {
   State<LoginScreen> createState() => _LoginScreenState();
 }
 
-class _LoginScreenState extends State<LoginScreen> {
+class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
   late final WebViewController _controller;
   bool _loading = true;
   bool _loggedInHint = false;
@@ -32,29 +33,39 @@ class _LoginScreenState extends State<LoginScreen> {
 
   final LocalApiServer _apiServer = LocalApiServer();
   final SettingsService _settings = SettingsService();
+  final HeadlessBridge _headless = HeadlessBridge();
   static const MethodChannel _appChannel = MethodChannel('notrack_bridge/app');
   String _apiKey = '';
   int _apiPort = SettingsService.defaultPort;
   bool _serverRunning = false;
   String _serverStatus = 'Server stopped';
+  bool _bgReady = false;
+  bool _bgLoggedIn = false;
+  String _bgStatus = 'Background bridge not started';
   Future<void> _sendQueue = Future<void>.value();
   Timer? _keepAliveTimer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _headless.onSnapshot = _onHeadlessSnapshot;
+    _headless.onStatus = _onHeadlessStatus;
+
     _controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(const Color(0x00000000))
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageStarted: (_) {
+            if (!mounted) return;
             setState(() {
               _loading = true;
               _status = 'Loading page...';
             });
           },
           onPageFinished: (_) async {
+            if (!mounted) return;
             setState(() {
               _loading = false;
               _status = 'Page loaded. Login if needed, then open chat UI.';
@@ -63,6 +74,7 @@ class _LoginScreenState extends State<LoginScreen> {
             await _controller.runJavaScript(BridgeScripts.requestState());
           },
           onWebResourceError: (error) {
+            if (!mounted) return;
             setState(() {
               _loading = false;
               _status = 'Load error: ${error.description}';
@@ -78,6 +90,34 @@ class _LoginScreenState extends State<LoginScreen> {
     _initApiServer();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (_serverRunning && !_headless.isRunning) {
+        unawaited(_headless.start());
+      }
+    }
+  }
+
+  void _onHeadlessStatus(String status) {
+    if (!mounted || _bgStatus == status) return;
+    setState(() => _bgStatus = status);
+  }
+
+  void _onHeadlessSnapshot(BridgeSnapshot snap) {
+    if (!mounted) return;
+    final ready = _headless.isReady;
+    final newStatus = snap.loggedIn
+        ? 'Background bridge connected (ready for OpenCode)'
+        : 'Background bridge loaded — login on website, then refresh';
+    setState(() {
+      _bgReady = ready;
+      _bgLoggedIn = snap.loggedIn;
+      _bgStatus = newStatus;
+    });
+    _mergeMessages(snap.messages);
+  }
+
   void _onBridgeMessage(JavaScriptMessage message) {
     _lastBridgeRaw = message.message;
     try {
@@ -85,12 +125,24 @@ class _LoginScreenState extends State<LoginScreen> {
       final type = data['type'];
       if (type == 'state') {
         final loggedIn = data['loggedIn'] == true;
-        setState(() {
-          _loggedInHint = loggedIn;
-          _status = loggedIn
-              ? 'Website ready. You can open the app chat interface.'
-              : 'Please login on the website, then continue.';
-        });
+        final wasLoggedIn = _loggedInHint;
+        if (mounted) {
+          setState(() {
+            _loggedInHint = loggedIn;
+            _status = loggedIn
+                ? 'Website ready. You can open the app chat interface.'
+                : 'Please login on the website, then continue.';
+          });
+        }
+        if (loggedIn && !wasLoggedIn) {
+          // Let the visible WebView finish storing cookies, then reload the
+          // background WebView so it picks up the logged-in session.
+          Future<void>.delayed(const Duration(milliseconds: 900), () {
+            if (mounted && _headless.isRunning) {
+              _headless.reload();
+            }
+          });
+        }
       } else if (type == 'messages') {
         final list = (data['messages'] as List? ?? [])
             .whereType<Map>()
@@ -110,6 +162,7 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _mergeMessages(List<ChatMessage> incoming) {
+    if (!mounted) return;
     // Merge the page's latest messages into our list. Messages we added
     // locally (sent from the app chat UI) are kept unless the page reports
     // the same message.
@@ -126,29 +179,44 @@ class _LoginScreenState extends State<LoginScreen> {
     });
   }
 
-  Future<void> _sendToWebsite(String text) async {
+  /// Sends through the visible WebView. Only used as a foreground fallback
+  /// when the native background bridge is unavailable.
+  Future<void> _sendToWebsiteVisible(String text) async {
     final js = BridgeScripts.sendMessage(text);
     final result = await _controller.runJavaScriptReturningResult(js);
-    // Optimistically add user message to local UI if not already visible.
-    setState(() {
-      _messages.add(ChatMessage(role: 'user', text: text, localOnly: true));
-      _status = 'Message sent to website. Waiting for AI reply...';
-    });
-    // Ask for state updates; observer will also push updates.
+    if (mounted) {
+      setState(() {
+        final exists = _messages.any((e) => e.role == 'user' && e.text == text);
+        if (!exists) {
+          _messages.add(ChatMessage(role: 'user', text: text, localOnly: true));
+        }
+        _status = 'Message sent (website view). Waiting for AI reply...';
+      });
+    }
     await Future<void>.delayed(const Duration(milliseconds: 500));
     await _controller.runJavaScript(BridgeScripts.requestState());
-    debugPrint('send result: $result');
+    debugPrint('visible send result: $result');
   }
 
   Future<void> _refreshBridge() async {
     await _controller.runJavaScript(BridgeScripts.installObserver());
     await _controller.runJavaScript(BridgeScripts.requestState());
+    if (_headless.isRunning) {
+      await _headless.reload();
+    } else {
+      await _headless.start();
+    }
   }
 
   void _openChatUi() {
     setState(() {
       _showWebView = false;
     });
+    if (!_headless.isRunning) {
+      unawaited(_headless.start());
+    } else if (!_headless.isLoggedIn) {
+      unawaited(_headless.reload());
+    }
   }
 
   void _openWebsite() {
@@ -163,6 +231,9 @@ class _LoginScreenState extends State<LoginScreen> {
     final enabled = await _settings.getEnabled();
     _apiServer.updateApiKey(_apiKey);
     _apiServer.updateChatHandler(sendPromptAndWaitReply);
+    // Start the invisible background WebView early so the app chat UI works
+    // even when the local API server is toggled off.
+    unawaited(_headless.start());
     if (enabled) {
       await _startServer();
     } else {
@@ -170,7 +241,7 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  Future<void> _startServer() async {
+  Future<void> _startServer({bool userInitiated = false}) async {
     try {
       await _apiServer.start(
         port: _apiPort,
@@ -179,10 +250,23 @@ class _LoginScreenState extends State<LoginScreen> {
       );
       await _settings.setEnabled(true);
       await WakelockPlus.enable();
-      try { await _appChannel.invokeMethod('startForegroundService'); } catch (_) {}
-      try { await _appChannel.invokeMethod('requestIgnoreBatteryOptimizations'); } catch (_) {}
+      try {
+        await _appChannel.invokeMethod('requestNotificationPermission');
+      } catch (_) {}
+      try {
+        await _appChannel.invokeMethod('startForegroundService');
+      } catch (_) {}
+      if (userInitiated) {
+        try {
+          await _appChannel.invokeMethod('requestIgnoreBatteryOptimizations');
+        } catch (_) {}
+      }
+      await _headless.start();
       _keepAliveTimer?.cancel();
       _keepAliveTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
+        try {
+          await _headless.snapshot();
+        } catch (_) {}
         try {
           await _controller.runJavaScript(BridgeScripts.requestState());
         } catch (_) {}
@@ -191,6 +275,8 @@ class _LoginScreenState extends State<LoginScreen> {
       setState(() {
         _serverRunning = true;
         _serverStatus = 'Server running on port ${_apiServer.port}';
+        _bgReady = _headless.isReady;
+        _bgLoggedIn = _headless.isLoggedIn;
       });
     } catch (e) {
       if (!mounted) return;
@@ -205,7 +291,9 @@ class _LoginScreenState extends State<LoginScreen> {
     await _apiServer.stop();
     await _settings.setEnabled(false);
     await WakelockPlus.disable();
-    try { await _appChannel.invokeMethod('stopForegroundService'); } catch (_) {}
+    try {
+      await _appChannel.invokeMethod('stopForegroundService');
+    } catch (_) {}
     _keepAliveTimer?.cancel();
     _keepAliveTimer = null;
     if (!mounted) return;
@@ -217,7 +305,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
   Future<void> _toggleServer(bool value) async {
     if (value) {
-      await _startServer();
+      await _startServer(userInitiated: true);
     } else {
       await _stopServer();
     }
@@ -280,6 +368,7 @@ class _LoginScreenState extends State<LoginScreen> {
           port: _apiPort,
           localIp: ip,
           logs: _apiServer.logs,
+          backgroundStatus: _bgStatus,
           onToggleServer: _toggleServer,
           onRegenerateKey: _regenerateApiKey,
           onPortChanged: _updatePort,
@@ -288,6 +377,11 @@ class _LoginScreenState extends State<LoginScreen> {
             if (mounted) setState(() {});
           },
           onSetApiKey: _setApiKey,
+          onReconnectBackground: () async {
+            await _headless.reload();
+            await Future<void>.delayed(const Duration(seconds: 5));
+            return _bgStatus;
+          },
         ),
       ),
     );
@@ -310,11 +404,45 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<String> _sendPromptAndWaitReplyInternal(String prompt, {required Duration timeout}) async {
+    try {
+      await _headless.start();
+      if (!_headless.isRunning) {
+        throw StateError(_headless.lastError.isNotEmpty
+            ? _headless.lastError
+            : 'Background bridge not running');
+      }
+      final reply = await _headless.sendAndWait(prompt, timeout: timeout);
+      if (mounted) {
+        setState(() {
+          _bgReady = _headless.isReady;
+          _bgLoggedIn = _headless.isLoggedIn;
+          _bgStatus = 'Background bridge connected (ready for OpenCode)';
+          _status = 'AI replied via background bridge.';
+        });
+      }
+      return reply;
+    } on TimeoutException {
+      // The prompt may already have been sent to the website; do not resend.
+      rethrow;
+    } catch (e) {
+      debugPrint('Headless bridge failed: $e — falling back to visible WebView');
+      if (mounted) {
+        setState(() {
+          _bgReady = false;
+          _bgLoggedIn = false;
+          _bgStatus = 'Background bridge error: $e';
+        });
+      }
+      return _sendViaVisibleAndWait(prompt, timeout: timeout);
+    }
+  }
+
+  /// Foreground fallback used only if the native background bridge fails.
+  Future<String> _sendViaVisibleAndWait(String prompt, {required Duration timeout}) async {
     final before = List<ChatMessage>.from(_messages);
     final beforeLastAssistant = _lastAssistantText(before);
 
-    await _sendToWebsite(prompt);
-    // Give the page a moment to register the message.
+    await _sendToWebsiteVisible(prompt);
     await Future<void>.delayed(const Duration(milliseconds: 1200));
 
     final deadline = DateTime.now().add(timeout);
@@ -333,7 +461,6 @@ class _LoginScreenState extends State<LoginScreen> {
           lastSeen = currentAssistant;
           stableTicks = 0;
         }
-        // Consider reply complete when text is stable for ~2 polls.
         if (stableTicks >= 2) {
           return currentAssistant;
         }
@@ -359,13 +486,16 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _keepAliveTimer?.cancel();
     _apiServer.stop();
+    _headless.stop();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final bgConnected = _bgReady && _bgLoggedIn;
     return Scaffold(
       appBar: AppBar(
         title: const Text('NoTrack Bridge'),
@@ -396,15 +526,30 @@ class _LoginScreenState extends State<LoginScreen> {
               child: Row(
                 children: [
                   Icon(
-                    _loggedInHint ? Icons.check_circle : Icons.info_outline,
+                    bgConnected ? Icons.cloud_done : (_headless.isRunning ? Icons.cloud_queue : Icons.cloud_off),
                     size: 18,
-                    color: _loggedInHint ? Colors.green : null,
+                    color: bgConnected
+                        ? Colors.green
+                        : (_headless.isRunning ? Colors.orange : Colors.grey),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(
-                      _status,
-                      style: Theme.of(context).textTheme.bodySmall,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _status,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          _bgStatus,
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: bgConnected ? Colors.green.shade700 : null,
+                                fontWeight: bgConnected ? FontWeight.w600 : null,
+                              ),
+                        ),
+                      ],
                     ),
                   ),
                   if (_loading)
@@ -455,5 +600,28 @@ class _LoginScreenState extends State<LoginScreen> {
         ],
       ),
     );
+  }
+
+  Future<void> _sendToWebsite(String text) async {
+    if (mounted) {
+      setState(() {
+        _messages.add(ChatMessage(role: 'user', text: text, localOnly: true));
+        _status = 'Sending to notrack.ai...';
+      });
+    }
+    try {
+      await sendPromptAndWaitReply(text);
+      if (mounted) {
+        setState(() {
+          _status = 'AI replied via bridge.';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _status = 'Send failed: $e';
+        });
+      }
+    }
   }
 }
