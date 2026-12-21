@@ -128,6 +128,17 @@ class CdpConnection {
     }
   }
 
+  Future<void> scroll(double x, double y, double deltaY,
+      {double deltaX = 0}) async {
+    await send('Input.dispatchMouseEvent', {
+      'type': 'mouseWheel',
+      'x': x,
+      'y': y,
+      'deltaX': deltaX,
+      'deltaY': deltaY,
+    });
+  }
+
   Future<void> insertText(String text) async {
     await send('Input.insertText', {'text': text});
   }

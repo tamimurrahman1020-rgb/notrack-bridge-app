@@ -980,6 +980,11 @@ class LocalApiServer {
       <button id="backBtn">Backspace</button>
     </div>
     <div class="row" style="margin-top:8px">
+      <button id="upBtn">Scroll Up</button>
+      <button id="downBtn">Scroll Down</button>
+      <span class="small">মোবাইল: স্ক্রিনশটে ট্যাপ = ক্লিক/টাচ। স্ক্রল বাটন ব্যবহার করুন।</span>
+    </div>
+    <div class="row" style="margin-top:8px">
       <input id="navInput" placeholder="https://notrack.ai/chat" style="flex:1"/>
       <button id="navBtn">Go</button>
       <button id="reloadBtn">Reload bridge</button>
@@ -1073,14 +1078,37 @@ async function refreshShot(){
   finally{ shotBusy=false; }
 }
 
-if(q('shot')) q('shot').onclick = async (ev)=>{
-  const img=q('shot'); if(!img.naturalWidth) return;
-  const rect = img.getBoundingClientRect();
-  const x = (ev.clientX - rect.left) * (img.naturalWidth / rect.width);
-  const y = (ev.clientY - rect.top) * (img.naturalHeight / rect.height);
-  await api('/api/input',{method:'POST', body: JSON.stringify({action:'click', x, y})});
-  setTimeout(refreshShot, 600);
-};
+if(q('shot')){
+  const img=q('shot');
+  img.addEventListener('dragstart', e=>e.preventDefault());
+  let touchStartY=null, touchStartX=null, touchMoved=false;
+  img.addEventListener('touchstart', (ev)=>{ if(ev.touches.length!==1) return; touchStartY=ev.touches[0].clientY; touchStartX=ev.touches[0].clientX; touchMoved=false; }, {passive:true});
+  img.addEventListener('touchmove', (ev)=>{ if(touchStartY==null||ev.touches.length!==1) return; const dy=touchStartY-ev.touches[0].clientY; const dx=touchStartX-ev.touches[0].clientX; if(Math.abs(dy)>10||Math.abs(dx)>10) touchMoved=true; }, {passive:true});
+  img.addEventListener('touchend', async (ev)=>{
+    if(touchStartY==null) return;
+    const t = ev.changedTouches[0];
+    const rect = img.getBoundingClientRect();
+    const x = (t.clientX - rect.left) * (img.naturalWidth / rect.width);
+    const y = (t.clientY - rect.top) * (img.naturalHeight / rect.height);
+    const dy = touchStartY - t.clientY;
+    touchStartY=null; touchStartX=null;
+    if(touchMoved && Math.abs(dy)>25){
+      await api('/api/input',{method:'POST', body: JSON.stringify({action:'scroll', x, y, deltaY: dy*2})});
+      setTimeout(refreshShot, 450);
+      return;
+    }
+    await api('/api/input',{method:'POST', body: JSON.stringify({action:'click', x, y})});
+    setTimeout(refreshShot, 600);
+  }, {passive:true});
+  img.onclick = async (ev)=>{
+    if(!img.naturalWidth) return;
+    const rect = img.getBoundingClientRect();
+    const x = (ev.clientX - rect.left) * (img.naturalWidth / rect.width);
+    const y = (ev.clientY - rect.top) * (img.naturalHeight / rect.height);
+    await api('/api/input',{method:'POST', body: JSON.stringify({action:'click', x, y})});
+    setTimeout(refreshShot, 600);
+  };
+}
 if(q('typeBtn')) q('typeBtn').onclick = async ()=>{
   const text=q('typeInput').value; if(!text) return;
   await api('/api/input',{method:'POST', body: JSON.stringify({action:'type', text})});
@@ -1089,6 +1117,8 @@ if(q('typeBtn')) q('typeBtn').onclick = async ()=>{
 };
 if(q('enterBtn')) q('enterBtn').onclick = async ()=>{ await api('/api/input',{method:'POST', body: JSON.stringify({action:'key', key:'Enter'})}); setTimeout(refreshShot, 700); };
 if(q('backBtn')) q('backBtn').onclick = async ()=>{ await api('/api/input',{method:'POST', body: JSON.stringify({action:'key', key:'Backspace'})}); setTimeout(refreshShot, 400); };
+if(q('upBtn')) q('upBtn').onclick = async ()=>{ await api('/api/input',{method:'POST', body: JSON.stringify({action:'scroll', deltaY:-500})}); setTimeout(refreshShot, 400); };
+if(q('downBtn')) q('downBtn').onclick = async ()=>{ await api('/api/input',{method:'POST', body: JSON.stringify({action:'scroll', deltaY:500})}); setTimeout(refreshShot, 400); };
 if(q('navBtn')) q('navBtn').onclick = async ()=>{
   const url=q('navInput').value.trim(); if(!url) return;
   q('shotInfo').textContent='Navigating...';

@@ -605,6 +605,12 @@ class ChromiumBridge {
     await cdp.pressKey(key, modifiers: modifiers);
   }
 
+  Future<void> scroll(double x, double y, double deltaY) async {
+    final cdp = _cdp;
+    if (cdp == null || cdp.isClosed) throw StateError('Not connected');
+    await cdp.scroll(x, y, deltaY);
+  }
+
   Future<void> navigate(String targetUrl) async {
     final cdp = _cdp;
     if (cdp == null || cdp.isClosed) throw StateError('Not connected');

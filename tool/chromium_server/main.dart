@@ -85,6 +85,11 @@ Future<void> main(List<String> args) async {
             .map((e) => e.toString())
             .toList();
         if (key.isNotEmpty) await bridge.pressKey(key, modifiers: mods);
+      case 'scroll':
+        final x = (action['x'] as num?)?.toDouble() ?? 200;
+        final y = (action['y'] as num?)?.toDouble() ?? 400;
+        final dy = (action['deltaY'] as num?)?.toDouble() ?? 300;
+        await bridge.scroll(x, y, dy);
       case 'navigate':
         final target = (action['url'] ?? '').toString().trim();
         if (target.isNotEmpty) {
