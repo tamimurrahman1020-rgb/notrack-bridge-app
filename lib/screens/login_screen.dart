@@ -181,6 +181,23 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
     });
   }
 
+  /// Records a prompt sent through the chat handler (OpenCode → local API
+  /// → app) in the on-screen message list, even if the site never echoed
+  /// the rows back.
+  void _recordPromptAndReply(String prompt, String? reply) {
+    if (!mounted) return;
+    setState(() {
+      if (!_messages.any((m) => m.role == 'user' && m.text == prompt)) {
+        _messages.add(ChatMessage(role: 'user', text: prompt, localOnly: true));
+      }
+      if (reply != null &&
+          reply.trim().isNotEmpty &&
+          !_messages.any((m) => m.role == 'assistant' && m.text == reply)) {
+        _messages.add(ChatMessage(role: 'assistant', text: reply));
+      }
+    });
+  }
+
   /// Sends through the visible WebView. Only used as a foreground fallback
   /// when the native background bridge is unavailable.
   Future<void> _sendToWebsiteVisible(String text) async {
@@ -462,6 +479,7 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
       };
       try {
         final result = await _sendPromptAndWaitReplyInternal(prompt, timeout: timeout);
+        _recordPromptAndReply(prompt, result);
         _lastRequest = {
           ..._lastRequest,
           'finishedAt': DateTime.now().toIso8601String(),
@@ -469,6 +487,9 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
         };
         if (!completer.isCompleted) completer.complete(result);
       } catch (e, st) {
+        // The prompt may already have been handed to the site (e.g. a reply
+        // timeout) even though we got no reply back.
+        _recordPromptAndReply(prompt, null);
         _lastRequest = {
           ..._lastRequest,
           'finishedAt': DateTime.now().toIso8601String(),
