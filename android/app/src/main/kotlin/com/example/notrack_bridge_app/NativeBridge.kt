@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -13,6 +14,15 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+
+/**
+ * WebView that never consumes touch events, so it can stay in the shown state
+ * underneath the Flutter UI without stealing input.
+ */
+private class BackgroundWebView(context: Context) : WebView(context) {
+    override fun dispatchTouchEvent(event: MotionEvent?): Boolean = false
+    override fun dispatchGenericMotionEvent(event: MotionEvent?): Boolean = false
+}
 
 /**
  * A persistent, invisible WebView owned by the app (not tied to the Flutter
@@ -47,8 +57,13 @@ object NativeBridge {
         val activity = MainActivity.current
         val ctx: Context = activity ?: context.applicationContext
         return try {
-            val wv = WebView(ctx)
+            val wv = BackgroundWebView(ctx)
             wv.setBackgroundColor(Color.TRANSPARENT)
+            wv.alpha = 0f
+            wv.isFocusable = false
+            wv.isFocusableInTouchMode = false
+            wv.isClickable = false
+            wv.isLongClickable = false
             wv.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -117,14 +132,26 @@ object NativeBridge {
         if (activity == null) return
         try {
             val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
-            if (wv.parent === content) return
+            if (wv.parent === content) {
+                // Keep it shown (alpha 0) so Chromium treats the page as visible
+                // and keeps rAF/timers running while the app is in the foreground.
+                wv.visibility = View.VISIBLE
+                wv.alpha = 0f
+                if (content.indexOfChild(wv) != 0) {
+                    content.removeView(wv)
+                    content.addView(wv, 0)
+                }
+                return
+            }
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            wv.visibility = View.INVISIBLE
-            content.addView(wv)
+            wv.visibility = View.VISIBLE
+            wv.alpha = 0f
+            // Index 0: underneath the Flutter view, so it never blocks touches.
+            content.addView(wv, 0)
         } catch (_: Exception) {
         }
     }

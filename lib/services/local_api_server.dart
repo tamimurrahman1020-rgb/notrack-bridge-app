@@ -11,6 +11,11 @@ class LocalApiServer {
   String modelName = 'notrack-web-bridge';
   final List<Map<String, dynamic>> _logs = [];
 
+  /// Optional diagnostics hooks wired up by the UI. Both are only reachable
+  /// after API-key authentication.
+  Future<Map<String, dynamic>> Function()? debugProvider;
+  Future<String> Function(String script)? evalHandler;
+
   bool get isRunning => _server != null;
   int? get port => _server?.port;
   List<Map<String, dynamic>> get logs => List.unmodifiable(_logs);
@@ -32,6 +37,8 @@ class LocalApiServer {
     _apiKey = apiKey;
     _chatHandler = chatHandler;
     _server = await HttpServer.bind(InternetAddress.anyIPv4, port, shared: true);
+    // Keep long-running chat completions alive while waiting for notrack.ai.
+    _server!.idleTimeout = const Duration(minutes: 15);
     _server!.listen(_handleRequest, onError: (Object e) {
       _addLog('server_error', {'error': e.toString()});
     });
@@ -115,6 +122,50 @@ class LocalApiServer {
 
       if (req.method == 'POST' && path == '/api/send') {
         await _handleSimpleSend(req);
+        return;
+      }
+
+      if (req.method == 'GET' && (path == '/api/debug' || path == '/debug')) {
+        Map<String, dynamic> info = {};
+        final provider = debugProvider;
+        if (provider != null) {
+          try {
+            info = Map<String, dynamic>.from(await provider());
+          } catch (e, st) {
+            info = {
+              'providerError': e.toString(),
+              'providerStack': st.toString(),
+            };
+          }
+        }
+        await _json(req, 200, {
+          'ok': true,
+          'time': DateTime.now().toIso8601String(),
+          'serverLogs': logs,
+          ...info,
+        });
+        return;
+      }
+
+      if (req.method == 'POST' &&
+          (path == '/api/debug/eval' || path == '/debug/eval')) {
+        final body = await _readJsonBody(req);
+        final script = (body['script'] ?? '').toString();
+        final handler = evalHandler;
+        if (script.trim().isEmpty || handler == null) {
+          await _json(req, 400, {
+            'ok': false,
+            'error': 'script is required and the bridge must be initialized',
+          });
+          return;
+        }
+        try {
+          final result =
+              await handler(script).timeout(const Duration(seconds: 25));
+          await _json(req, 200, {'ok': true, 'result': result});
+        } catch (e) {
+          await _json(req, 200, {'ok': false, 'error': e.toString()});
+        }
         return;
       }
 

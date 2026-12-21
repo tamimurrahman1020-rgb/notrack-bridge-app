@@ -3,30 +3,6 @@
 /// The selectors are heuristic because notrack.ai has no public API.
 class BridgeConfig {
   static const String chatUrl = 'https://notrack.ai/chat';
-
-  /// CSS selectors tried in order to find the message input.
-  static const List<String> inputSelectors = [
-    'textarea',
-    '[contenteditable="true"]',
-    'input[type="text"]',
-  ];
-
-  /// CSS selectors tried in order to find the send button.
-  static const List<String> sendSelectors = [
-    'button[aria-label*="send" i]',
-    'button[title*="send" i]',
-    'button[type="submit"]',
-    'form button',
-    'button.send',
-  ];
-
-  /// Selectors that likely contain chat messages.
-  static const List<String> messageContainerSelectors = [
-    '[class*="message"]',
-    '[class*="chat"]',
-    'main',
-    'body',
-  ];
 }
 
 class BridgeScripts {
@@ -36,8 +12,8 @@ class BridgeScripts {
   /// updates through `window.Bridge.postMessage` (webview_flutter channel).
   ///
   /// In headless mode (native background WebView) no observer is installed;
-  /// Flutter polls [snapshot] instead, which works even while the UI is in
-  /// the background.
+  /// Dart polls [snapshot] instead, which works even while the UI is in the
+  /// background.
   static String installObserver({bool headless = false}) {
     final headlessLiteral = headless ? 'true' : 'false';
     return r'''
@@ -68,6 +44,20 @@ class BridgeScripts {
     const r = el.getBoundingClientRect();
     const s = window.getComputedStyle(el);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+  }
+
+  function cleanText(el) {
+    if (!el) return '';
+    try {
+      const clone = el.cloneNode(true);
+      const junk = clone.querySelectorAll('details, .think, .err, .meta, .reasoning-meta, button, script, style, .copy-code, .typing, .stream-typing, .thinking-timer');
+      for (const n of junk) n.remove();
+      let t = (clone.textContent || '').replace(/\u200b/g, '').replace(/\u00a0/g, ' ');
+      t = t.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      return t;
+    } catch (e) {
+      return ((el.innerText || el.textContent || '') + '').trim();
+    }
   }
 
   function findInput() {
@@ -115,38 +105,91 @@ class BridgeScripts {
     return buttons.length ? buttons[buttons.length - 1] : null;
   }
 
+  function isBusy() {
+    try {
+      const stop = document.getElementById('stopBtn');
+      if (stop && !stop.hidden) return true;
+      const go = document.getElementById('goBtn');
+      if (go && go.hidden) return true;
+    } catch (e) {}
+    return false;
+  }
+
   function isLoggedIn() {
-    // Heuristic: presence of chat input usually means chat UI is usable.
-    // Also look for common account indicators.
-    const input = findInput();
-    const bodyText = document.body ? (document.body.innerText || '') : '';
-    const hasSignIn = /sign in free|sign in/i.test(bodyText);
-    const hasAccountHints = /sign out|logout|log out|profile|settings/i.test(bodyText);
-    return !!input && (!hasSignIn || hasAccountHints);
+    // notrack.ai lets you chat without an account and its page always contains
+    // a "Sign in" link, so the account state cannot be inferred from text.
+    // A usable composer is what matters for the bridge.
+    return !!findInput();
+  }
+
+  function messageRole(row) {
+    const cls = (row.className || '').toString().toLowerCase();
+    const tokens = cls.split(/\s+/);
+    if (tokens.indexOf('usr') !== -1) return 'user';
+    for (const t of tokens) {
+      if (t === 'syn' || t.indexOf('ag-') === 0 || t === 'assistant' || t === 'bot') return 'assistant';
+    }
+    return 'unknown';
   }
 
   function collectMessages() {
-    // notrack.ai renders chat messages as .row divs; the class contains
-    // 'usr' for the user, and 'ag-a'/'ag-b'/'ag-c'/'syn' for AI speakers.
-    const rows = Array.from(document.querySelectorAll('.row'));
+    // notrack.ai renders chat messages as .row divs inside #flow; the class
+    // contains 'usr' for the user, and 'ag-a'/'ag-b'/'ag-c'/'syn' for AI speakers.
+    const scope = document.getElementById('flow');
+    const rows = Array.from((scope || document).querySelectorAll('.row'));
     const items = [];
     for (const r of rows) {
       if (!visible(r)) continue;
-      const cls = (r.className || '').toString().toLowerCase();
-      let role = 'unknown';
-      if (cls.includes('usr')) {
-        role = 'user';
-      } else if (cls.includes('ag-') || cls.includes('assistant') || cls.includes('ai') || cls.includes('bot') || cls.includes('syn')) {
-        role = 'assistant';
-      }
-      // Prefer the .message-body child; fall back to the row's own text.
+      // Skip the transient "thinking..." placeholder bubble.
+      if (r.dataset && r.dataset.thinking === '1') continue;
+      const role = messageRole(r);
       const body = r.querySelector('.message-body');
-      let txt = body ? (body.innerText || body.textContent || '').trim() : (r.innerText || '').trim();
+      const txt = cleanText(body || r);
       if (!txt || txt.length < 1) continue;
       if (items.length && items[items.length - 1].text === txt) continue;
       items.push({ role: role, text: txt });
     }
-    return items.slice(-50);
+    return items.slice(-60);
+  }
+
+  function collectErrors() {
+    try {
+      const scope = document.getElementById('flow') || document;
+      const out = [];
+      for (const e of Array.from(scope.querySelectorAll('.err'))) {
+        const t = (e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t) out.push(t);
+      }
+      return out.slice(-20);
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function flushPendingStream() {
+    // Hidden WebViews throttle requestAnimationFrame, so streamed deltas can
+    // sit unflushed in memory. Push them to the DOM before reading it.
+    try {
+      if (typeof flushStreamText === 'function' && typeof stream !== 'undefined' && stream && stream.dirty) {
+        flushStreamText();
+      }
+    } catch (e) {}
+  }
+
+  function snapshotObject() {
+    flushPendingStream();
+    const errs = collectErrors();
+    return {
+      ok: true,
+      loggedIn: isLoggedIn(),
+      hasInput: !!findInput(),
+      hasSend: !!findSendButton(),
+      busy: isBusy(),
+      url: location.href,
+      title: document.title || '',
+      messages: collectMessages(),
+      errors: errs
+    };
   }
 
   function emitState() {
@@ -156,13 +199,13 @@ class BridgeScripts {
       url: location.href,
       title: document.title,
       hasInput: !!findInput(),
-      hasSend: !!findSendButton()
+      hasSend: !!findSendButton(),
+      busy: isBusy()
     });
   }
 
   function emitMessages() {
-    const messages = collectMessages();
-    post({ type: 'messages', messages: messages });
+    post({ type: 'messages', messages: collectMessages() });
   }
 
   window.__ntBridgeSend = function(text) {
@@ -170,6 +213,18 @@ class BridgeScripts {
       window.__ntLastSent = text;
       const input = findInput();
       if (!input) return JSON.stringify({ ok: false, error: 'input_not_found' });
+
+      function acceptedNow() {
+        try {
+          if (input.value === '') return true;
+          if (input.disabled) return true;
+          const stop = document.getElementById('stopBtn');
+          if (stop && !stop.hidden) return true;
+          const go = document.getElementById('goBtn');
+          if (go && (go.hidden || go.disabled)) return true;
+        } catch (e) {}
+        return false;
+      }
 
       input.focus();
       if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
@@ -185,28 +240,45 @@ class BridgeScripts {
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
       } else {
-        // contenteditable
         input.textContent = text;
         input.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
       }
 
       const send = findSendButton();
-      if (send) {
-        send.click();
-      } else {
-        // fallback: submit form or press Enter
+      if (send) send.click();
+      if (!acceptedNow()) {
         const form = input.closest('form');
         if (form) {
-          if (form.requestSubmit) form.requestSubmit(); else form.submit();
-        } else {
-          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
-          input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }));
+          try {
+            if (form.requestSubmit) form.requestSubmit();
+            else form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+          } catch (e) {}
         }
+      }
+      if (!acceptedNow()) {
+        try {
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+          input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        } catch (e) {}
+      }
+      if (!acceptedNow()) {
+        return JSON.stringify({ ok: false, error: 'site_ignored_submit', busy: isBusy(), hasInput: !!findInput() });
       }
       return JSON.stringify({ ok: true });
     } catch (e) {
       return JSON.stringify({ ok: false, error: String(e) });
     }
+  };
+
+  window.__ntBridgeStop = function() {
+    try {
+      const stop = document.getElementById('stopBtn');
+      if (stop && !stop.hidden) {
+        stop.click();
+        return true;
+      }
+    } catch (e) {}
+    return false;
   };
 
   window.__ntBridgeGetState = function() {
@@ -217,15 +289,32 @@ class BridgeScripts {
 
   window.__ntBridgeSnapshot = function() {
     try {
-      return JSON.stringify({
-        ok: true,
-        loggedIn: isLoggedIn(),
-        hasInput: !!findInput(),
-        hasSend: !!findSendButton(),
-        url: location.href,
-        title: document.title || '',
-        messages: collectMessages()
-      });
+      return JSON.stringify(snapshotObject());
+    } catch (e) {
+      return JSON.stringify({ ok: false, error: String(e) });
+    }
+  };
+
+  window.__ntBridgeDebug = function() {
+    try {
+      const out = snapshotObject();
+      out.readyState = document.readyState;
+      out.visibility = document.visibilityState;
+      out.userAgent = navigator.userAgent;
+      out.installed = !!window.__ntBridgeInstalled;
+      out.cookies = (function() {
+        try {
+          return document.cookie ? 'present:' + document.cookie.length : 'none';
+        } catch (e) { return 'error:' + e; }
+      })();
+      out.localStorageKeys = (function() {
+        try { return Object.keys(localStorage).slice(0, 40); } catch (e) { return ['error:' + e]; }
+      })();
+      out.bodyText = ((document.body && document.body.innerText) || '').slice(0, 5000);
+      const flow = document.getElementById('flow');
+      out.flowHtmlTail = flow && flow.innerHTML ? flow.innerHTML.slice(-4000) : '';
+      out.htmlSnippet = document.documentElement ? document.documentElement.outerHTML.slice(0, 1500) : '';
+      return JSON.stringify(out);
     } catch (e) {
       return JSON.stringify({ ok: false, error: String(e) });
     }
@@ -261,6 +350,11 @@ class BridgeScripts {
     return "(function(){try{if(!window.__ntBridgeSend)return JSON.stringify({ok:false,error:'not_ready'});return window.__ntBridgeSend($escaped);}catch(e){return JSON.stringify({ok:false,error:String(e)});}})();";
   }
 
+  /// Stops an in-progress generation on the page (clicks the stop button).
+  static String stop() {
+    return "(function(){try{return !!(window.__ntBridgeStop && window.__ntBridgeStop());}catch(e){return false;}})();";
+  }
+
   static String requestState() {
     return "window.__ntBridgeGetState && window.__ntBridgeGetState();";
   }
@@ -268,6 +362,11 @@ class BridgeScripts {
   /// Pollable snapshot of the page state, returned as a JSON string.
   static String snapshot() {
     return "(function(){try{if(!window.__ntBridgeSnapshot)return JSON.stringify({ok:false,error:'not_ready'});return window.__ntBridgeSnapshot();}catch(e){return JSON.stringify({ok:false,error:String(e)});}})();";
+  }
+
+  /// Verbose page state used by the diagnostics endpoint.
+  static String debug() {
+    return "(function(){try{if(!window.__ntBridgeDebug)return JSON.stringify({ok:false,error:'not_ready'});return window.__ntBridgeDebug();}catch(e){return JSON.stringify({ok:false,error:String(e)});}})();";
   }
 
   static String _jsString(String value) {

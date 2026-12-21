@@ -10,18 +10,59 @@ class BridgeSnapshot {
   final bool loggedIn;
   final bool hasInput;
   final bool hasSend;
+  final bool busy;
   final String url;
   final String title;
   final List<ChatMessage> messages;
+  final List<String> errors;
 
   const BridgeSnapshot({
     required this.loggedIn,
     required this.hasInput,
     required this.hasSend,
+    this.busy = false,
     required this.url,
     required this.title,
     required this.messages,
+    this.errors = const [],
   });
+
+  Map<String, dynamic> toDebugMap() => {
+        'loggedIn': loggedIn,
+        'hasInput': hasInput,
+        'hasSend': hasSend,
+        'busy': busy,
+        'url': url,
+        'title': title,
+        'messageCount': messages.length,
+        'lastMessages': messages
+            .skip(messages.length > 4 ? messages.length - 4 : 0)
+            .map((m) => {'role': m.role, 'text': _short(m.text)})
+            .toList(),
+        'errors': errors,
+      };
+
+  static String _short(String s) =>
+      s.length <= 300 ? s : '${s.substring(0, 300)}...(${s.length} chars)';
+}
+
+/// Thrown when the background bridge itself is not usable (not started, page
+/// not ready, channel failure). The caller may fall back to the visible view.
+class BridgeUnavailableException implements Exception {
+  final String message;
+  BridgeUnavailableException(this.message);
+  @override
+  String toString() => message;
+}
+
+/// Thrown when the page was reached but the site rejected the message or did
+/// not answer. The prompt may already have been sent, so callers must not
+/// blindly resend it through another WebView.
+class BridgeRequestException implements Exception {
+  final String message;
+  BridgeRequestException(this.message);
+  @override
+  String toString() => message;
 }
 
 class _NotReadyException implements Exception {
@@ -48,7 +89,7 @@ class HeadlessBridge {
   String _lastError = '';
   Timer? _pollTimer;
   BridgeSnapshot? _lastSnapshot;
-  DateTime? _lastReloadAt;
+  String _lastPollSummary = '';
 
   void Function(BridgeSnapshot snapshot)? onSnapshot;
   void Function(String status)? onStatus;
@@ -63,7 +104,7 @@ class HeadlessBridge {
   void _log(String message) {
     final stamp = DateTime.now().toIso8601String();
     _logs.add('$stamp $message');
-    if (_logs.length > 100) _logs.removeRange(0, _logs.length - 100);
+    if (_logs.length > 150) _logs.removeRange(0, _logs.length - 150);
     // ignore: avoid_print
     print('[HeadlessBridge] $message');
   }
@@ -96,6 +137,7 @@ class HeadlessBridge {
       _started = ok == true;
       _ready = false;
       _lastError = '';
+      _lastPollSummary = '';
       _log(_started
           ? 'native background webview started'
           : 'native bridge start returned false');
@@ -129,7 +171,6 @@ class HeadlessBridge {
       return;
     }
     _ready = false;
-    _lastReloadAt = DateTime.now();
     try {
       await _channel.invokeMethod('reload').timeout(const Duration(seconds: 10));
       _log('reload requested');
@@ -164,13 +205,22 @@ class HeadlessBridge {
     if (!_started) return;
     try {
       final snap = await snapshot();
-      _ready = true;
+      _ready = snap.hasInput;
       _lastError = '';
       _lastSnapshot = snap;
       onSnapshot?.call(snap);
-      onStatus?.call(snap.loggedIn
-          ? 'Background bridge connected'
-          : 'Background bridge loaded (login needed)');
+      final summary =
+          'ready=${snap.hasInput} busy=${snap.busy} msgs=${snap.messages.length} '
+          'errs=${snap.errors.length} url=${snap.url}';
+      if (summary != _lastPollSummary) {
+        _lastPollSummary = summary;
+        _log('poll: $summary');
+      }
+      onStatus?.call(snap.hasInput
+          ? (snap.busy
+              ? 'Background bridge connected (AI responding...)'
+              : 'Background bridge connected (ready for OpenCode)')
+          : 'Background bridge loaded — waiting for chat page');
     } on _NotReadyException {
       _ready = false;
       try {
@@ -179,6 +229,10 @@ class HeadlessBridge {
     } catch (e) {
       _ready = false;
       _lastError = e.toString();
+      if (_lastPollSummary != _lastError) {
+        _lastPollSummary = _lastError;
+        _log('poll error: $e');
+      }
     }
   }
 
@@ -187,6 +241,56 @@ class HeadlessBridge {
         .invokeMethod('eval', {'script': script})
         .timeout(const Duration(seconds: 20));
     return _unwrapJsString(raw);
+  }
+
+  /// Evaluates an arbitrary script in the background WebView. Used by the
+  /// local diagnostics endpoint. Never throws.
+  Future<String> evalRaw(String script) async {
+    try {
+      final raw = await _channel
+          .invokeMethod('eval', {'script': script})
+          .timeout(const Duration(seconds: 20));
+      return _unwrapJsString(raw);
+    } catch (e) {
+      return 'EVAL_ERROR: $e';
+    }
+  }
+
+  /// Verbose diagnostic state for the debugging endpoint.
+  Future<Map<String, dynamic>> debugInfo() async {
+    Map<String, dynamic> nativeStatus = {};
+    try {
+      final raw = await _channel
+          .invokeMethod('status')
+          .timeout(const Duration(seconds: 5));
+      if (raw is Map) {
+        nativeStatus = Map<String, dynamic>.from(raw);
+      }
+    } catch (e) {
+      nativeStatus = {'error': e.toString()};
+    }
+    final out = <String, dynamic>{
+      'running': isRunning,
+      'ready': isReady,
+      'loggedIn': isLoggedIn,
+      'lastError': _lastError,
+      'lastSnapshot': _lastSnapshot?.toDebugMap(),
+      'nativeStatus': nativeStatus,
+      'logs': logs,
+    };
+    try {
+      final raw = await _eval(BridgeScripts.debug());
+      if (raw.trim().isNotEmpty && raw.trim() != 'null') {
+        try {
+          out['page'] = jsonDecode(raw);
+        } catch (_) {
+          out['pageRaw'] = raw;
+        }
+      }
+    } catch (e) {
+      out['pageError'] = e.toString();
+    }
+    return out;
   }
 
   Future<BridgeSnapshot> snapshot() async {
@@ -218,13 +322,19 @@ class HeadlessBridge {
             ))
         .where((m) => m.text.trim().isNotEmpty)
         .toList();
+    final errors = (map['errors'] as List? ?? [])
+        .map((e) => e.toString().trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
     return BridgeSnapshot(
       loggedIn: map['loggedIn'] == true,
       hasInput: map['hasInput'] == true,
       hasSend: map['hasSend'] == true,
+      busy: map['busy'] == true,
       url: (map['url'] ?? '').toString(),
       title: (map['title'] ?? '').toString(),
       messages: messages,
+      errors: errors,
     );
   }
 
@@ -249,22 +359,36 @@ class HeadlessBridge {
   }
 
   Future<BridgeSnapshot> waitUntilReady(
-      {Duration timeout = const Duration(seconds: 25)}) async {
+      {Duration timeout = const Duration(seconds: 20)}) async {
+    try {
+      return await _waitForReadyOnce(timeout);
+    } on BridgeUnavailableException {
+      // The page may have been loaded before the network/cookies were ready.
+      // One reload is enough to recover in almost every case.
+      if (!_started) rethrow;
+      _log('not ready, reloading background page once');
+      await reload();
+      return _waitForReadyOnce(const Duration(seconds: 25));
+    }
+  }
+
+  Future<BridgeSnapshot> _waitForReadyOnce(Duration timeout) async {
     final deadline = DateTime.now().add(timeout);
     String lastProblem = 'not ready';
+    BridgeSnapshot? lastSnap;
     while (DateTime.now().isBefore(deadline)) {
       try {
         final snap = await snapshot();
+        lastSnap = snap;
         if (snap.hasInput) {
           _ready = true;
           _lastSnapshot = snap;
           return snap;
         }
-        lastProblem = snap.loggedIn
-            ? 'chat input not found on page'
-            : 'not logged in to notrack.ai';
+        lastProblem =
+            'chat input not found on page (url=${snap.url}, title=${snap.title})';
       } on _NotReadyException {
-        lastProblem = 'page still loading';
+        lastProblem = 'page still loading (helpers not installed yet)';
         try {
           await _eval(_installScript);
         } catch (_) {}
@@ -273,54 +397,81 @@ class HeadlessBridge {
       }
       await Future<void>.delayed(const Duration(milliseconds: 900));
     }
-    throw StateError(
-        'Background bridge not ready: $lastProblem. Open NoTrack Bridge, log in on notrack.ai, then tap "Reconnect background bridge".');
+    final url = lastSnap == null ? '' : ' [url=${lastSnap.url}]';
+    throw BridgeUnavailableException(
+        'Background bridge not ready: $lastProblem$url. Open NoTrack Bridge, '
+        'wait for the notrack.ai chat page to load, then tap "Reconnect background bridge".');
+  }
+
+  Future<BridgeSnapshot> _ensureIdle(BridgeSnapshot snap) async {
+    if (!snap.busy) return snap;
+    _log('page is busy before sending; waiting up to 20s');
+    final deadline = DateTime.now().add(const Duration(seconds: 20));
+    while (DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 1000));
+      try {
+        final cur = await snapshot();
+        _lastSnapshot = cur;
+        if (!cur.busy) return cur;
+      } catch (_) {}
+    }
+    _log('page still busy; clicking stop on the website');
+    try {
+      await _eval(BridgeScripts.stop());
+    } catch (_) {}
+    await Future<void>.delayed(const Duration(milliseconds: 1500));
+    try {
+      final cur = await snapshot();
+      _lastSnapshot = cur;
+      if (!cur.busy) return cur;
+    } catch (_) {}
+    _log('still busy after stop; reloading background bridge');
+    await reload();
+    return waitUntilReady();
   }
 
   Future<String> sendAndWait(String prompt,
       {Duration timeout = const Duration(seconds: 180)}) async {
     await start();
     if (!_started) {
-      throw StateError('Background bridge is not available: $_lastError');
+      throw BridgeUnavailableException(
+          'Background bridge is not available: ${_lastError.isEmpty ? "not started" : _lastError}');
     }
     var snap = await waitUntilReady();
-    if (!snap.loggedIn) {
-      // The visible WebView may have logged in after the background WebView
-      // loaded; reload once to pick up fresh cookies.
-      final lastReload = _lastReloadAt;
-      if (lastReload == null ||
-          DateTime.now().difference(lastReload) > const Duration(seconds: 10)) {
-        await reload();
-        snap = await waitUntilReady();
-      }
+    snap = await _ensureIdle(snap);
+
+    final baselineCount = snap.messages.length;
+    final baselineAssistant = _lastAssistantText(snap.messages);
+    final baselineErrors = List<String>.from(snap.errors);
+
+    Future<Map<String, dynamic>> trySend() async {
+      final raw = await _eval(BridgeScripts.sendMessage(prompt));
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      } catch (_) {}
+      return {'ok': false, 'error': 'invalid_response: ${_truncate(raw, 160)}'};
     }
 
-    final beforeMessages = snap.messages;
-    final baselineCount = beforeMessages.length;
-    final baselineAssistant = _lastAssistantText(beforeMessages);
-
-    final sendRaw = await _eval(BridgeScripts.sendMessage(prompt));
-    bool sent = false;
-    String sendError = '';
-    try {
-      final decoded = jsonDecode(sendRaw);
-      if (decoded is Map) {
-        sent = decoded['ok'] == true;
-        sendError = (decoded['error'] ?? '').toString();
-      }
-    } catch (_) {
-      sendError = 'invalid response';
+    var sendResult = await trySend();
+    if (sendResult['ok'] != true) {
+      _log('first send attempt failed: ${sendResult['error']}');
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+      sendResult = await trySend();
     }
-    if (!sent) {
-      throw StateError(
-          'Failed to send message to notrack.ai chat: ${sendError.isEmpty ? 'unknown error' : sendError}');
+    if (sendResult['ok'] != true) {
+      final err = (sendResult['error'] ?? 'unknown error').toString();
+      final summary = await _pageSummary();
+      throw BridgeRequestException(
+          'Failed to send message to notrack.ai chat: $err. $summary');
     }
     _log('message sent to background webview (${prompt.length} chars)');
 
     final deadline = DateTime.now().add(timeout);
     String lastSeen = '';
     int stableTicks = 0;
-    var sawSnapshot = false;
+    String lastProblem = 'no reply yet';
+    BridgeSnapshot? lastCur;
 
     while (DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 1200));
@@ -328,39 +479,89 @@ class HeadlessBridge {
       try {
         cur = await snapshot();
       } catch (e) {
+        lastProblem = 'snapshot error: $e';
         continue;
       }
       _lastSnapshot = cur;
-      _ready = true;
-      sawSnapshot = true;
+      _ready = cur.hasInput;
+      lastCur = cur;
       onSnapshot?.call(cur);
 
-      final candidate = _findNewAssistantReply(
-          cur.messages, baselineCount, baselineAssistant);
+      final newErrors = _newErrors(baselineErrors, cur.errors);
+      final candidate =
+          _findReply(cur.messages, prompt, baselineCount, baselineAssistant);
       if (candidate.isNotEmpty) {
         if (candidate == lastSeen) {
           stableTicks++;
         } else {
           lastSeen = candidate;
           stableTicks = 0;
+          _log('reply candidate changed (${candidate.length} chars, busy=${cur.busy})');
         }
-        if (stableTicks >= 2) {
-          _log('reply received (${candidate.length} chars)');
+        if (stableTicks >= 2 && !cur.busy) {
+          _log('reply received (${candidate.length} chars, busy=${cur.busy})');
           return candidate;
         }
+        lastProblem = 'reply still changing / page busy';
+      } else if (newErrors.isNotEmpty && !cur.busy) {
+        _log('notrack.ai error shown: ${newErrors.join(" | ")}');
+        throw BridgeRequestException(
+            'notrack.ai returned an error: ${newErrors.join(" | ")}');
+      } else {
+        lastProblem = 'waiting for assistant message '
+            '(msgs=${cur.messages.length}, busy=${cur.busy}, errors=${cur.errors.length})';
       }
     }
 
-    if (lastSeen.isNotEmpty) return lastSeen;
-    if (!sawSnapshot) {
-      throw StateError(
-          'Lost connection to the background bridge while waiting for a reply.');
+    if (lastSeen.isNotEmpty) {
+      _log('timeout reached while reply was still streaming; returning last seen text');
+      return lastSeen;
     }
-    throw TimeoutException('Timed out waiting for AI reply from notrack.ai');
+    final c = lastCur;
+    final state = c == null
+        ? 'no snapshot received'
+        : 'url=${c.url}, busy=${c.busy}, hasInput=${c.hasInput}, '
+            'msgs=${c.messages.length}, errors=${c.errors.join(" | ")}';
+    throw BridgeRequestException(
+        'Timed out after ${timeout.inSeconds}s waiting for notrack.ai reply '
+        '($lastProblem; $state).');
   }
 
-  String _findNewAssistantReply(
-      List<ChatMessage> messages, int baselineCount, String baselineAssistant) {
+  List<String> _newErrors(List<String> baseline, List<String> current) {
+    if (current.length <= baseline.length) return const [];
+    return current.sublist(baseline.length);
+  }
+
+  Future<String> _pageSummary() async {
+    try {
+      final cur = await snapshot();
+      return '[page url=${cur.url}, hasInput=${cur.hasInput}, busy=${cur.busy}, '
+          'msgs=${cur.messages.length}, errors=${cur.errors.join(" | ")}]';
+    } catch (e) {
+      return '[page state unavailable: $e]';
+    }
+  }
+
+  String _truncate(String s, int max) =>
+      s.length <= max ? s : '${s.substring(0, max)}...';
+
+  String _findReply(List<ChatMessage> messages, String prompt, int baselineCount,
+      String baselineAssistant) {
+    final normPrompt = prompt.trim();
+    if (normPrompt.isNotEmpty) {
+      for (var i = messages.length - 1; i >= 0; i--) {
+        final m = messages[i];
+        if (m.role == 'user' && m.text.trim() == normPrompt) {
+          for (var j = messages.length - 1; j > i; j--) {
+            final a = messages[j];
+            if (a.role == 'assistant' && a.text.trim().isNotEmpty) {
+              return a.text.trim();
+            }
+          }
+          return '';
+        }
+      }
+    }
     for (var i = messages.length - 1; i >= baselineCount && i >= 0; i--) {
       final m = messages[i];
       if (m.role == 'assistant' && m.text.trim().isNotEmpty) {

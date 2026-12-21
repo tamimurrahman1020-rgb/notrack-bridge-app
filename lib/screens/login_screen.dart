@@ -44,6 +44,8 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
   String _bgStatus = 'Background bridge not started';
   Future<void> _sendQueue = Future<void>.value();
   Timer? _keepAliveTimer;
+  int _inFlight = 0;
+  Map<String, dynamic> _lastRequest = {};
 
   @override
   void initState() {
@@ -183,7 +185,9 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
   /// when the native background bridge is unavailable.
   Future<void> _sendToWebsiteVisible(String text) async {
     final js = BridgeScripts.sendMessage(text);
-    final result = await _controller.runJavaScriptReturningResult(js);
+    final result = await _controller
+        .runJavaScriptReturningResult(js)
+        .timeout(const Duration(seconds: 10));
     if (mounted) {
       setState(() {
         final exists = _messages.any((e) => e.role == 'user' && e.text == text);
@@ -194,7 +198,11 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
       });
     }
     await Future<void>.delayed(const Duration(milliseconds: 500));
-    await _controller.runJavaScript(BridgeScripts.requestState());
+    try {
+      await _controller
+          .runJavaScript(BridgeScripts.requestState())
+          .timeout(const Duration(seconds: 8));
+    } catch (_) {}
     debugPrint('visible send result: $result');
   }
 
@@ -231,6 +239,8 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
     final enabled = await _settings.getEnabled();
     _apiServer.updateApiKey(_apiKey);
     _apiServer.updateChatHandler(sendPromptAndWaitReply);
+    _apiServer.debugProvider = _buildDebugInfo;
+    _apiServer.evalHandler = _headless.evalRaw;
     // Start the invisible background WebView early so the app chat UI works
     // even when the local API server is toggled off.
     unawaited(_headless.start());
@@ -239,6 +249,53 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
     } else {
       if (mounted) setState(() {});
     }
+  }
+
+  Future<Map<String, dynamic>> _buildDebugInfo() async {
+    Map<String, dynamic> headlessInfo;
+    try {
+      headlessInfo = await _headless.debugInfo();
+    } catch (e) {
+      headlessInfo = {'error': e.toString()};
+    }
+    Map<String, dynamic> visibleInfo;
+    try {
+      final raw = await _controller
+          .runJavaScriptReturningResult(BridgeScripts.debug())
+          .timeout(const Duration(seconds: 8));
+      visibleInfo = {'raw': _visibleRawToString(raw)};
+    } catch (e) {
+      visibleInfo = {'error': e.toString()};
+    }
+    return {
+      'headless': headlessInfo,
+      'visible': visibleInfo,
+      'bgReady': _bgReady,
+      'bgLoggedIn': _bgLoggedIn,
+      'bgStatus': _bgStatus,
+      'status': _status,
+      'serverRunning': _serverRunning,
+      'inFlight': _inFlight,
+      'lastRequest': _lastRequest,
+    };
+  }
+
+  String _visibleRawToString(dynamic raw) {
+    if (raw == null) return '';
+    var v = raw.toString();
+    for (var i = 0; i < 2; i++) {
+      try {
+        final d = jsonDecode(v);
+        if (d is String) {
+          v = d;
+          continue;
+        }
+        return jsonEncode(d);
+      } catch (_) {
+        break;
+      }
+    }
+    return v;
   }
 
   Future<void> _startServer({bool userInitiated = false}) async {
@@ -392,12 +449,35 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
   /// Serialized so concurrent API calls don't collide.
   Future<String> sendPromptAndWaitReply(String prompt, {Duration timeout = const Duration(seconds: 180)}) {
     final completer = Completer<String>();
+    _lastRequest = {
+      'promptPreview': prompt.length > 120 ? '${prompt.substring(0, 120)}...' : prompt,
+      'queuedAt': DateTime.now().toIso8601String(),
+      'timeoutSeconds': timeout.inSeconds,
+    };
     _sendQueue = _sendQueue.catchError((_) {}).then((_) async {
+      _inFlight++;
+      _lastRequest = {
+        ..._lastRequest,
+        'startedAt': DateTime.now().toIso8601String(),
+      };
       try {
         final result = await _sendPromptAndWaitReplyInternal(prompt, timeout: timeout);
+        _lastRequest = {
+          ..._lastRequest,
+          'finishedAt': DateTime.now().toIso8601String(),
+          'ok': true,
+        };
         if (!completer.isCompleted) completer.complete(result);
       } catch (e, st) {
+        _lastRequest = {
+          ..._lastRequest,
+          'finishedAt': DateTime.now().toIso8601String(),
+          'ok': false,
+          'error': e.toString(),
+        };
         if (!completer.isCompleted) completer.completeError(e, st);
+      } finally {
+        _inFlight--;
       }
     });
     return completer.future;
@@ -423,6 +503,10 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
       return reply;
     } on TimeoutException {
       // The prompt may already have been sent to the website; do not resend.
+      rethrow;
+    } on BridgeRequestException {
+      // The prompt was already handed to the site; resending through the
+      // visible view would duplicate the user's message.
       rethrow;
     } catch (e) {
       debugPrint('Headless bridge failed: $e — falling back to visible WebView');
@@ -450,7 +534,11 @@ class _LoginScreenState extends State<LoginScreen> with WidgetsBindingObserver {
     int stableTicks = 0;
 
     while (DateTime.now().isBefore(deadline)) {
-      await _controller.runJavaScript(BridgeScripts.requestState());
+      try {
+        await _controller
+            .runJavaScript(BridgeScripts.requestState())
+            .timeout(const Duration(seconds: 8));
+      } catch (_) {}
       await Future<void>.delayed(const Duration(milliseconds: 900));
 
       final currentAssistant = _lastAssistantText(_messages);
