@@ -9,6 +9,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -31,6 +32,7 @@ private class BackgroundWebView(context: Context) : WebView(context) {
  */
 object NativeBridge {
     private var webView: WebView? = null
+    private var appContext: Context? = null
     private var installScript: String = ""
     private var loaded: Boolean = false
     private var lastUrl: String = ""
@@ -42,6 +44,7 @@ object NativeBridge {
     @SuppressLint("SetJavaScriptEnabled")
     fun start(context: Context, url: String, script: String): Boolean {
         installScript = script
+        appContext = context.applicationContext
         val existing = webView
         if (existing != null) {
             attachIfPossible()
@@ -54,8 +57,10 @@ object NativeBridge {
             }
             return true
         }
-        val activity = MainActivity.current
-        val ctx: Context = activity ?: context.applicationContext
+        // Always use the application context: the WebView must outlive any
+        // activity (the user may close the app UI while the bridge keeps
+        // serving requests in the background).
+        val ctx: Context = context.applicationContext
         return try {
             val wv = BackgroundWebView(ctx)
             wv.setBackgroundColor(Color.TRANSPARENT)
@@ -108,12 +113,23 @@ object NativeBridge {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): Boolean = false
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    // The WebView renderer was killed by the system (memory
+                    // pressure). Recreate it instead of letting the system
+                    // kill our whole process.
+                    handleRendererGone(view, detail)
+                    return true
+                }
             }
             webView = wv
             loaded = false
             lastError = ""
             lastUrl = url
-            attachToActivity(activity, wv)
+            attachToActivity(MainActivity.current, wv)
             wv.loadUrl(url)
             true
         } catch (e: Exception) {
@@ -123,9 +139,46 @@ object NativeBridge {
         }
     }
 
+    private fun handleRendererGone(view: WebView?, detail: RenderProcessGoneDetail?) {
+        loaded = false
+        lastError = "renderer process gone (crashed=${detail?.didCrash() == true})"
+        try {
+            (view?.parent as? ViewGroup)?.removeView(view)
+        } catch (_: Exception) {
+        }
+        try {
+            view?.destroy()
+        } catch (_: Exception) {
+        }
+        if (webView === view) {
+            webView = null
+        }
+        val ctx = appContext
+        val url = lastUrl
+        val script = installScript
+        if (ctx != null && url.isNotEmpty()) {
+            mainHandler.postDelayed({
+                if (webView == null) {
+                    start(ctx, url, script)
+                }
+            }, 1000)
+        }
+    }
+
     fun attachIfPossible() {
         val wv = webView ?: return
         attachToActivity(MainActivity.current, wv)
+    }
+
+    /// Detaches the WebView from a dying activity window without destroying
+    /// it, so the page keeps running (and keeps its chat session/timers) in
+    /// the background.
+    fun detachFromActivity() {
+        val wv = webView ?: return
+        try {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+        } catch (_: Exception) {
+        }
     }
 
     private fun attachToActivity(activity: MainActivity?, wv: WebView) {

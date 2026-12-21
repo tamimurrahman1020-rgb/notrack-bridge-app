@@ -11,16 +11,11 @@ class BootReceiver : BroadcastReceiver() {
             action == "android.intent.action.QUICKBOOT_POWERON" ||
             action == Intent.ACTION_MY_PACKAGE_REPLACED
         ) {
+            // Start the foreground service; it hosts the cached FlutterEngine
+            // so the API server and background bridge come up without opening
+            // the app UI.
             try {
                 BridgeForegroundService.start(context)
-            } catch (_: Exception) {
-            }
-            try {
-                val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
-                if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    context.startActivity(launch)
-                }
             } catch (_: Exception) {
             }
         }

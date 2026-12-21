@@ -28,14 +28,37 @@ class BridgeForegroundService : Service() {
             return START_NOT_STICKY
         }
         createChannel()
+        // Promote to foreground first: the system kills a service started with
+        // startForegroundService() if it does not call startForeground() within
+        // a few seconds, and booting the Flutter engine can take longer.
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
             0
         }
-        ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(), type)
+        try {
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(), type)
+        } catch (_: Exception) {
+            // Never let a refused foreground promotion crash the process that
+            // hosts the bridge and the local API server.
+        }
         acquireWakeLock()
+        // Host the Dart runtime (local API server + background bridge) in this
+        // foreground service so it works even when no activity/UI exists.
+        try {
+            BackgroundEngine.ensureStarted(applicationContext)
+        } catch (_: Exception) {
+        }
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep serving OpenCode after the user swipes the app from recents.
+        try {
+            BackgroundEngine.ensureStarted(applicationContext)
+        } catch (_: Exception) {
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
