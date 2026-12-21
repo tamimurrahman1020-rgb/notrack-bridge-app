@@ -499,6 +499,13 @@ class HeadlessBridge {
             'Failed to send message to notrack.ai chat: $err. $summary');
       }
     }
+    final fitted = sendResult['sentText'];
+    if (fitted is String && fitted.isNotEmpty && fitted != prompt) {
+      _log('prompt fitted to site limit (${prompt.length} -> ${fitted.length} chars)');
+      // The page shows the fitted text as the user message, so match replies
+      // against what was actually sent.
+      prompt = fitted;
+    }
     _log('message sent to background webview (${prompt.length} chars)');
 
     final deadline = DateTime.now().add(timeout);

@@ -428,6 +428,80 @@ class LocalApiServer {
     return out;
   }
 
+  /// notrack.ai free accounts accept at most 4,000 characters per message
+  /// (Plus 12,000 / Pro 20,000) and silently ignore longer submits. Keep the
+  /// OpenCode bridge prompt safely below that limit.
+  static const int _maxBridgePromptChars = 3900;
+
+  /// Strictly clips [s] to at most [max] UTF-16 code units, keeping the
+  /// beginning and the end (where the actual question usually is).
+  String _clip(String s, int max) {
+    if (max <= 0) return '';
+    if (s.length <= max) return s;
+    if (max <= 12) return s.substring(0, max);
+    const marker = '\n…\n';
+    final keep = max - marker.length;
+    final head = (keep * 3) ~/ 4;
+    final tail = keep - head;
+    return '${s.substring(0, head)}$marker${s.substring(s.length - tail)}';
+  }
+
+  /// Compact parameter summary from a JSON schema, e.g.
+  /// `command*:string, timeout?:number, description?:string`.
+  String _compactParams(dynamic schema) {
+    if (schema is! Map) return '';
+    final props = schema['properties'];
+    if (props is! Map) {
+      final t = schema['type'];
+      return t is String ? t : '';
+    }
+    final req = <String>{};
+    final r = schema['required'];
+    if (r is List) req.addAll(r.map((e) => e.toString()));
+    final parts = <String>[];
+    for (final entry in props.entries) {
+      final key = entry.key.toString();
+      final p = entry.value;
+      var typeName = 'any';
+      if (p is Map) {
+        final t = p['type'];
+        if (t is String) {
+          typeName = t;
+        } else if (t is List) {
+          typeName = t.map((e) => e.toString()).join('|');
+        }
+        final en = p['enum'];
+        if (en is List && en.isNotEmpty) {
+          typeName = en.take(5).map((e) => e.toString()).join('|');
+        } else if (typeName == 'array' && p['items'] is Map) {
+          final it = (p['items'] as Map)['type'];
+          if (it is String) typeName = '$it[]';
+        }
+      }
+      parts.add('$key${req.contains(key) ? '*' : '?'}:$typeName');
+    }
+    return _clip(parts.join(', '), 120);
+  }
+
+  String _buildToolLines(List<Map<String, dynamic>> tools) {
+    final lines = <String>[];
+    for (final t in tools) {
+      final name = (t['name'] ?? '').toString().trim();
+      if (name.isEmpty) continue;
+      final desc = _clip(
+          (t['description'] ?? '')
+              .toString()
+              .replaceAll(RegExp(r'\s+'), ' ')
+              .trim(),
+          55);
+      final params = _compactParams(t['parameters']);
+      var line = '- $name($params)${desc.isEmpty ? '' : ': $desc'}';
+      line = _clip(line, 175);
+      lines.add(line);
+    }
+    return lines.join('\n');
+  }
+
   String _buildBridgePrompt(List<Map> messages, List<Map<String, dynamic>> tools) {
     var lastUser = -1;
     for (var i = messages.length - 1; i >= 0; i--) {
@@ -439,9 +513,10 @@ class LocalApiServer {
     final userText =
         lastUser >= 0 ? _messageContentToText(messages[lastUser]['content']).trim() : '';
     if (tools.isEmpty) {
-      if (userText.isNotEmpty) return userText;
+      if (userText.isNotEmpty) return _clip(userText, _maxBridgePromptChars);
       if (messages.isNotEmpty) {
-        return _messageContentToText(messages.last['content']).trim();
+        return _clip(_messageContentToText(messages.last['content']).trim(),
+            _maxBridgePromptChars);
       }
       return '';
     }
@@ -460,57 +535,93 @@ class LocalApiServer {
       }
     }
 
-    final toolResults = <String>[];
+    // Newest tool results matter most: keep [label, content] pairs.
+    final toolResults = <List<String>>[];
     if (lastUser >= 0 && lastUser + 1 < messages.length) {
       for (final m in messages.sublist(lastUser + 1)) {
         if ((m['role'] ?? '').toString().toLowerCase() != 'tool') continue;
         final id = (m['tool_call_id'] ?? '').toString();
         final name = (m['name'] ?? toolNamesById[id] ?? 'tool').toString();
-        final content = _truncate(_messageContentToText(m['content']).trim(), 6000);
-        toolResults.add('Tool `$name` returned:\n$content');
+        final content = _messageContentToText(m['content']).trim();
+        toolResults.add(['Tool `$name` returned:', _clip(content, 12000)]);
       }
     }
 
-    final b = StringBuffer();
-    b.writeln('[NoTrack Bridge / OpenCode context]');
-    b.writeln(
-        "You are being used through OpenCode, an agentic coding assistant running on the user's Android device (Termux/Android). The user is chatting from OpenCode, not from the NoTrack website. OpenCode executes tools for you: shell/terminal commands, file reads/edits, web fetch, etc. You cannot execute commands directly; request a tool call and OpenCode will run it and send you the result.");
-    b.writeln(
-        'When you need a tool, reply with ONLY a JSON object in this exact format (no markdown fences, no extra text):');
-    b.writeln('{"tool_calls":[{"name":"<tool_name>","arguments":{...}}]}');
-    b.writeln('Available tools:');
-    for (final t in tools) {
-      final name = t['name'] as String;
-      final desc = _truncate(
-          (t['description'] ?? '').toString().replaceAll(RegExp(r'\s+'), ' ').trim(), 450);
-      final params = t['parameters'] == null ? '' : _truncate(jsonEncode(t['parameters']), 1600);
-      b.writeln('- $name: $desc${params.isEmpty ? '' : ' | parameters JSON schema: $params'}');
+    const intro = '[NoTrack Bridge / OpenCode context]\n'
+        "You are being used through OpenCode, an agentic coding assistant on the user's Android device. "
+        'You cannot run commands directly. To use a tool, reply with ONLY a JSON object in this exact '
+        'format (no markdown fences, no extra text): '
+        '{"tool_calls":[{"name":"<tool_name>","arguments":{...}}]}. '
+        'OpenCode runs the tools and sends you the results. If no tool is needed, reply normally as plain text.';
+    const rules =
+        'Rules: use the listed tools for shell/terminal/file/web tasks; only use names from the list; '
+        'arguments must match the schema (required fields are marked *); multiple calls may be in the tool_calls array.';
+    const instrTool =
+        "[Instruction] Continue the user's task using the tool results above. If you need another tool, reply with ONLY the tool_calls JSON; otherwise give the final answer.";
+    const instrPlain = "[Instruction] Respond to the user's message above.";
+
+    final toolText = _buildToolLines(tools);
+    var head = '$intro\nTools:\n$toolText\n$rules\n\n';
+    final instr = toolResults.isEmpty ? instrPlain : instrTool;
+    var reserve = instr.length + 4;
+    if (head.length + reserve > _maxBridgePromptChars - 240) {
+      // Too many huge tool schemas: clip the tool list section further.
+      final over = head.length + reserve - (_maxBridgePromptChars - 240);
+      final keep = toolText.length - over;
+      final clippedTools = keep > 0 ? _clip(toolText, keep) : '';
+      head = '$intro\nTools:\n$clippedTools\n$rules\n\n';
+      reserve = instr.length + 4;
     }
-    b.writeln('Rules:');
-    b.writeln(
-        '- Use the tools whenever the user asks you to run terminal/shell commands, inspect or edit files, fetch URLs, etc. When a shell/command tool is available, never say you cannot run shell commands: request that tool instead.');
-    b.writeln(
-        "- Use only tool names from the list above; arguments must match the tool's JSON schema.");
-    b.writeln('- You may request several tool calls in the tool_calls array.');
-    b.writeln('- If no tool is needed, reply normally as plain text (without JSON).');
-    b.writeln();
+
+    final sb = StringBuffer(head);
+    var budget = _maxBridgePromptChars - head.length - reserve;
+
+    String shownUser = '';
     if (userText.isNotEmpty) {
-      b.writeln('[User message]');
-      b.writeln(_truncate(userText, 12000));
+      const marker = '[User message]\n';
+      final hasTools = toolResults.isNotEmpty;
+      final separators = hasTools ? '\n\n[Tool results]\n'.length : 0;
+      final avail = budget - marker.length - separators;
+      if (avail > 40) {
+        final want = hasTools ? (avail * 0.42).floor() : avail;
+        shownUser = _clip(userText, want < avail ? want : avail);
+      }
+    }
+    if (shownUser.isNotEmpty) {
+      sb.write('[User message]\n');
+      sb.write(shownUser);
+      budget -= '[User message]\n'.length + shownUser.length;
     }
     if (toolResults.isNotEmpty) {
-      b.writeln();
-      b.writeln('[Tool results]');
-      for (final r in toolResults.take(6)) {
-        b.writeln(r);
-        b.writeln();
+      const marker = '[Tool results]\n';
+      final avail = budget - (shownUser.isNotEmpty ? 2 : 0) - marker.length;
+      if (avail > 60) {
+        if (shownUser.isNotEmpty) sb.write('\n\n');
+        sb.write(marker);
+        final picked = <String>[];
+        var b = avail;
+        for (var i = toolResults.length - 1; i >= 0; i--) {
+          final label = toolResults[i][0];
+          final content = toolResults[i][1];
+          final sep = picked.isEmpty ? 0 : 2;
+          final cap = b - sep - label.length - 1;
+          if (cap < 60) break;
+          final piece = '$label\n${_clip(content, cap)}';
+          picked.add(piece);
+          b -= piece.length + sep;
+        }
+        sb.write(picked.reversed.join('\n\n'));
       }
-      b.writeln(
-          "[Instruction] Continue the user's task using the tool results above. If you need another tool, reply with ONLY the tool_calls JSON. Otherwise give the final answer.");
-    } else {
-      b.writeln("[Instruction] Respond to the user's message above.");
     }
-    return b.toString().trim();
+    if (shownUser.isNotEmpty || toolResults.isNotEmpty) {
+      sb.write('\n');
+      sb.write(toolResults.isNotEmpty ? instrTool : instrPlain);
+    }
+    final out = sb.toString();
+    return (out.length > _maxBridgePromptChars
+            ? _clip(out, _maxBridgePromptChars)
+            : out)
+        .trim();
   }
 
   List<Map<String, dynamic>>? _parseToolCalls(
@@ -651,13 +762,6 @@ class LocalApiServer {
       }
     }
     return -1;
-  }
-
-  String _truncate(String s, int max) {
-    if (s.length <= max) return s;
-    final head = max * 2 ~/ 3;
-    final tail = max - head;
-    return '${s.substring(0, head)}\n...[${s.length - max} chars omitted]...\n${s.substring(s.length - tail)}';
   }
 
   String _messageContentToText(dynamic content) {

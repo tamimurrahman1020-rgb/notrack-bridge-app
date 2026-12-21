@@ -115,6 +115,25 @@ class BridgeScripts {
     return false;
   }
 
+  function siteLimit() {
+    // notrack.ai silently ignores submits longer than its per-message limit
+    // (4,000 chars on the free plan; 12,000 Plus / 20,000 Pro). The page
+    // states the current limit in words ("Messages up to 4,000 characters").
+    try {
+      const t = (document.body && document.body.innerText) || '';
+      const m = t.match(/Messages\s+up\s+to\s+([\d,]+)\s+characters/i);
+      if (m) {
+        const n = parseInt(m[1].replace(/,/g, ''), 10);
+        if (n > 0) return n;
+      }
+    } catch (e) {}
+    try {
+      const el = document.getElementById('field');
+      if (el && el.maxLength && el.maxLength > 0) return el.maxLength;
+    } catch (e) {}
+    return 4000;
+  }
+
   function isLoggedIn() {
     // notrack.ai lets you chat without an account and its page always contains
     // a "Sign in" link, so the account state cannot be inferred from text.
@@ -214,25 +233,25 @@ class BridgeScripts {
       const input = findInput();
       if (!input) return JSON.stringify({ ok: false, error: 'input_not_found' });
 
-      let submitted = false;
-      try {
-        const form = input.closest('form');
-        if (form) {
-          form.addEventListener('submit', function () { submitted = true; });
-        }
-      } catch (e) {}
+      // The site silently ignores submits over its character limit, so fit
+      // the text within the limit before typing it into the field.
+      const limit = siteLimit();
+      let sentText = String(text == null ? '' : text);
+      if (limit > 0 && sentText.length > limit) {
+        const marker = '\n...[trimmed]...\n';
+        const budget = limit - marker.length;
+        const headLen = Math.floor(budget * 0.72);
+        const tailLen = budget - headLen;
+        sentText = sentText.slice(0, headLen) + marker + sentText.slice(sentText.length - tailLen);
+      }
 
       function acceptedNow() {
         try {
           if (input.disabled) return true;
-        } catch (e) {}
-        // Accepted when the field was cleared, the input was disabled, or a
-        // submit event already reached the form (the site may restore the
-        // text into the field for a moment after sending).
-        if (submitted) return true;
-        try {
           if (input.value === '') return true;
         } catch (e) {}
+        // Submit ignored (busy / upload in progress / over limit): the text is
+        // still sitting in the input, so report that the send was not accepted.
         return false;
       }
 
@@ -243,15 +262,15 @@ class BridgeScripts {
           : window.HTMLInputElement.prototype;
         const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value');
         if (nativeSetter && nativeSetter.set) {
-          nativeSetter.set.call(input, text);
+          nativeSetter.set.call(input, sentText);
         } else {
-          input.value = text;
+          input.value = sentText;
         }
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
       } else {
-        input.textContent = text;
-        input.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+        input.textContent = sentText;
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, data: sentText, inputType: 'insertText' }));
       }
 
       const send = findSendButton();
@@ -272,9 +291,9 @@ class BridgeScripts {
         } catch (e) {}
       }
       if (!acceptedNow()) {
-        return JSON.stringify({ ok: false, error: 'site_ignored_submit', busy: isBusy(), hasInput: !!findInput() });
+        return JSON.stringify({ ok: false, error: 'site_ignored_submit', busy: isBusy(), hasInput: !!findInput(), sentText: sentText });
       }
-      return JSON.stringify({ ok: true });
+      return JSON.stringify({ ok: true, sentText: sentText });
     } catch (e) {
       return JSON.stringify({ ok: false, error: String(e) });
     }
