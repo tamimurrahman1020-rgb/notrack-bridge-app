@@ -175,6 +175,21 @@ class HeadlessBridge {
       await _channel.invokeMethod('reload').timeout(const Duration(seconds: 10));
       _log('reload requested');
       onStatus?.call('Reloading background bridge...');
+      // Wait for the new page to finish loading, otherwise the next snapshot
+      // can still hit the old document that is about to be torn down.
+      final deadline = DateTime.now().add(const Duration(seconds: 25));
+      while (DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        try {
+          final st = await _channel
+              .invokeMethod('status')
+              .timeout(const Duration(seconds: 3));
+          if (st is Map && st['loaded'] == true) {
+            _log('reload finished');
+            break;
+          }
+        } catch (_) {}
+      }
     } catch (e) {
       _lastError = e.toString();
       _log('reload error: $e');
